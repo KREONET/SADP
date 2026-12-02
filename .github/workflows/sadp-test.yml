@@ -1,8 +1,5 @@
-# 머지 조건: `bash ./sadp --test` 전체 통과.
-#
-# pre-commit과 같은 명령을 돌린다. 시험은 예제 site.env로 렌더한 fixture 사본에서 돌기 때문에
-# 이 job은 사이트 site.env나 클러스터 없이 결정적으로 끝나야 한다. 이 job을 브랜치 보호의
-# required status check로 지정해야 실제 머지 조건이 된다(저장소 설정에서 한 번 지정).
+# 머지를 차단하려면 브랜치 보호에서 test와 portal 두 job을 모두 required status check로 지정한다.
+# test는 pre-commit과 같은 명령을 예제 site.env로 렌더한 fixture 사본에서 돌린다.
 # Forgejo Actions도 .forgejo/workflows가 없으면 이 디렉터리를 읽는다.
 name: sadp-test
 
@@ -51,3 +48,43 @@ jobs:
           # 오류 문구를 비교하는 시험이 러너 locale에 흔들리지 않게 고정한다.
           LC_ALL: C.UTF-8
         run: bash ./sadp --test
+
+  portal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/portal-lite/backend/go.mod
+          cache-dependency-path: apps/portal-lite/backend/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Helm 버전 파일을 읽기 위한 의존성
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+
+      - name: 고정 버전 helm
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import yaml; print(yaml.safe_load(open("versions.lock.yaml"))["delivery"]["helm"])')
+          archive="helm-v${version}-linux-amd64.tar.gz"
+          curl -fsSLO "https://get.helm.sh/${archive}"
+          curl -fsSLO "https://get.helm.sh/${archive}.sha256sum"
+          sha256sum -c "${archive}.sha256sum"
+          mkdir -p "${RUNNER_TEMP}/helm"
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}/helm" --strip-components=1 linux-amd64/helm
+          echo "${RUNNER_TEMP}/helm" >> "${GITHUB_PATH}"
+
+      - name: Portal 회귀 시험
+        env:
+          SADP_REQUIRE_PORTAL_CHECKS: "1"
+          LC_ALL: C.UTF-8
+        run: bash ./sadp --test-portal

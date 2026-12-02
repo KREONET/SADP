@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """호스트를 바꾸지 않고 무인 설치의 중단·재시작·TLS 기록 경계를 검증한다."""
 import importlib.util
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -11,7 +11,12 @@ import subprocess
 import tempfile
 import tarfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import sadp_test_fixture
+
+# 지문은 실제 렌더 결과로 검증하므로 사이트별 계약 대신 예제 입력으로 만든 사본을 사용한다.
+sadp_test_fixture.reexec_in_fixture(__file__)
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("install_all", ROOT / "scripts/install/sadp-install-all.py")
@@ -23,18 +28,47 @@ EXAMPLE = (ROOT / "environments/site.env.example").read_text()
 class Simulation(mod.Installer):
     def __init__(self, path):
         super().__init__(path)
+        self.node_name = self.cfg["nodes"]["controlHostname"]
+        self.state = path.parent / "state"
+        self.state.mkdir(exist_ok=True)
         self.events = []
         self.fail_phase = False
         self.fail_drain = False
-        self.cordoned = False
+        self.node_states = {}
         self.bad_certificate = False
+
+    def node(self, name):
+        control = self.cfg["nodes"]["controlHostname"]
+        addresses = {control: self.cfg["nodes"]["controlIP"], **dict(self.cfg["nodes"]["workers"])}
+        return self.node_states.setdefault(name, {
+            "metadata": {"name": name, "annotations": {},
+                         "labels": {"node-role.kubernetes.io/control-plane": ""} if name == control else {}},
+            "spec": {"unschedulable": False, "taints": []},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                       "addresses": [{"type": "InternalIP", "address": addresses.get(name)}]},
+        })
 
     def kctl(self, *args, **kwargs):
         self.events.append(args)
-        if args[0] == "drain" and self.fail_drain:
-            raise mod.InstallError("PDB rejected drain")
-        if args[:2] == ("get", "node"):
-            body = {"spec": {"unschedulable": self.cordoned}}
+        body = {}
+        if args[0] == "drain":
+            self.node(args[1])["spec"]["unschedulable"] = True
+            if self.fail_drain:
+                raise mod.InstallError("PDB rejected drain")
+        elif args[0] == "uncordon":
+            self.node(args[1])["spec"]["unschedulable"] = False
+        elif args[:2] == ("annotate", "node"):
+            annotations = self.node(args[2])["metadata"]["annotations"]
+            if args[3].endswith("-"):
+                del annotations[args[3][:-1]]
+            else:
+                key, value = args[3].split("=")
+                annotations[key] = value
+        elif args[:2] == ("get", "node"):
+            body = self.node(args[2])
+        elif args[:2] == ("get", "nodes"):
+            names = [self.node_name, *dict(self.cfg["nodes"]["workers"])]
+            body = {"items": [self.node(name) for name in names]}
         elif args[:2] == ("get", "certificate"):
             tls = self.cfg["tls"]
             suffix = "-staging" if tls["issuerMode"] == "staging" else ""
@@ -42,8 +76,6 @@ class Simulation(mod.Installer):
                     "spec": {"issuerRef": {"name": tls["clusterIssuerName"] + suffix}},
                     "status": {"conditions": [{"type": "Ready", "status": "True",
                                                 "observedGeneration": 1 if self.bad_certificate else 2}]}}
-        else:
-            body = {}
         return subprocess.CompletedProcess(args, 0, json.dumps(body).encode())
 
     def phase(self, phase, **kwargs):
@@ -77,7 +109,7 @@ class InstallAllTest(unittest.TestCase):
                         self.installer.run(["systemctl", *arguments], capture=True)
                     message = str(caught.exception)
                     self.assertIn(unit + ".service " + action, message)
-                    self.assertIn("systemctl show " + unit, message)
+                    self.assertIn("systemctl show " + unit, "\n".join(caught.exception.next_steps))
                     self.assertNotIn("private-response-fixture", message)
 
     def test_other_failure_keeps_arguments_and_response_private(self):
@@ -108,7 +140,7 @@ class InstallAllTest(unittest.TestCase):
                 message = str(caught.exception)
                 self.assertIn(expected, message)
                 self.assertIn("push 사전 검사(dry-run)", message)
-                self.assertNotIn("private-", message)
+                self.assertNotIn("private-", message + "\n".join(caught.exception.next_steps))
                 self.assertIs(self.installer.git("diff", check=False), result)
 
     def test_default_plan_never_changes_host_or_env(self):
@@ -138,8 +170,9 @@ class InstallAllTest(unittest.TestCase):
 
     def test_stale_ready_condition_does_not_advance_env(self):
         self.installer.bad_certificate = True
-        with self.assertRaises(mod.InstallError):
+        with self.assertRaises(mod.InstallError) as caught:
             self.installer.finish_tls()
+        self.assertEqual(caught.exception.next_steps, mod.CERTIFICATE_NEXT)
         self.assertEqual(self.env.read_text(), EXAMPLE)
 
     def test_resume_production_does_not_reissue_staging(self):
@@ -176,13 +209,32 @@ class InstallAllTest(unittest.TestCase):
     def test_success_uncordons_only_after_ready(self):
         i = self.installer
         i.restart_node("worker", lambda: i.events.append(("configure",)), lambda: i.events.append(("restart",)))
-        self.assertEqual([e[0] for e in i.events], ["get", "drain", "configure", "restart", "ready", "uncordon"])
+        self.assertEqual([e[0] for e in i.events],
+                         ["get", "annotate", "drain", "configure", "restart", "ready", "uncordon", "annotate"])
+
+    def test_failed_attempt_cordon_is_released_on_next_success(self):
+        i = self.installer
+        with self.assertRaises(mod.InstallError):
+            i.restart_node("worker", lambda: None, Mock(side_effect=mod.InstallError("restart failed")))
+        node = i.node("worker")
+        self.assertTrue(node["spec"]["unschedulable"])
+        self.assertEqual(node["metadata"]["annotations"], {mod.INSTALL_CORDON_ANNOTATION: "true"})
+        self.assertNotIn(("uncordon", "worker"), i.events)
+        i.events.clear()
+        with redirect_stdout(io.StringIO()) as output:
+            i.restart_node("worker", lambda: None, lambda: None)
+        self.assertIn("[INFO] worker: 이전 설치 실행이 남긴 cordon을 이어받음", output.getvalue())
+        self.assertEqual(i.events[1], ("annotate", "node", "worker", mod.INSTALL_CORDON_ANNOTATION + "=true", "--overwrite"))
+        self.assertEqual(i.events[-2:], [("uncordon", "worker"), ("annotate", "node", "worker", mod.INSTALL_CORDON_ANNOTATION + "-")])
+        self.assertFalse(node["spec"]["unschedulable"])
+        self.assertEqual(node["metadata"]["annotations"], {})
 
     def test_existing_cordon_is_preserved(self):
         i = self.installer
-        i.cordoned = True
+        i.node("worker")["spec"]["unschedulable"] = True
         i.restart_node("worker", lambda: None, lambda: None)
-        self.assertFalse(any(e[0] == "uncordon" for e in i.events))
+        self.assertFalse(any(e[0] in ("uncordon", "annotate") for e in i.events))
+        self.assertTrue(i.node("worker")["spec"]["unschedulable"])
 
     def test_ssh_uses_noninteractive_strict_host_verification(self):
         i = self.installer
@@ -250,6 +302,7 @@ command() {
                 if label:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("worker " + expected + ": " + label + " 검사 실패", result.stderr)
+                    self.assertIn("\n[NEXT] ", result.stderr)
                     self.assertNotIn("[OK] worker " + expected + ": " + label, result.stdout)
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -258,9 +311,11 @@ command() {
     def test_ssh_failure_identifies_target_without_remote_script(self):
         self.installer.cfg["installer"]["sshUser"] = "root"
         with patch.object(self.installer, "run", side_effect=mod.InstallError("ssh 단계 실패(exit=1)")):
+            name, address = self.installer.cfg["nodes"]["workers"][0]
             with self.assertRaises(mod.InstallError) as caught:
-                self.installer.ssh("192.0.2.1", "private-script-fixture")
-        self.assertIn("root@192.0.2.1", str(caught.exception))
+                self.installer.ssh(address, "private-script-fixture")
+        self.assertIn(name, str(caught.exception))
+        self.assertNotIn(address, str(caught.exception))
         self.assertNotIn("private-script-fixture", str(caught.exception))
 
     def test_parser_rejects_ssh_option_injection(self):
@@ -292,13 +347,15 @@ command() {
              patch.object(i, "publish", side_effect=lambda: events.append(("publish",))), \
              patch.object(i, "nodes", side_effect=lambda: events.append(("nodes",))), \
              patch.object(i, "finish_tls", side_effect=lambda: events.append(("cluster",))):
-            i.install()
-        labels = [e[0] for e in events]
-        self.assertLess(labels.index("preflight"), labels.index("publish"))
-        self.assertLess(labels.index("/usr/local/bin/rke2"), labels.index("publish"))
-        self.assertLess(labels.index("publish"), labels.index("nodes"))
-        self.assertLess(labels.index("/usr/local/bin/rke2"), labels.index("nodes"))
-        self.assertLess(labels.index("nodes"), labels.index("cluster"))
+            for i.resume in (False, True):
+                with self.subTest(resume=i.resume):
+                    events.clear()
+                    i.install()
+                    labels = [e[0] for e in events]
+                    self.assertLess(labels.index("preflight"), labels.index("publish"))
+                    self.assertLess(labels.index("/usr/local/bin/rke2"), labels.index("publish"))
+                    self.assertLess(labels.index("publish"), labels.index("nodes"))
+                    self.assertLess(labels.index("nodes"), labels.index("cluster"))
         self.assertEqual(i.process_env["SADP_INSTALL_ALL"], "true")
 
     def test_push_failure_prevents_host_changes(self):
@@ -316,7 +373,8 @@ command() {
         i = self.installer
         i.node_name = i.cfg["nodes"]["controlHostname"]
         completed = []
-        with patch.object(i, "prepare_workers"), patch.object(i, "run"), patch.object(i, "ssh"), \
+        with patch.object(i, "node_inputs", return_value="1" * 64), \
+             patch.object(i, "prepare_workers"), patch.object(i, "run"), patch.object(i, "ssh"), \
              patch.object(i, "restart_node", side_effect=lambda name, *_: completed.append(name)):
             i.nodes()
         self.assertEqual(completed, [name for name, _ in i.cfg["nodes"]["workers"]] + [i.node_name])
@@ -324,7 +382,7 @@ command() {
     def test_single_server_needs_no_ssh(self):
         i = self.installer
         i.cfg["nodes"]["workers"] = []
-        with patch.object(i, "prepare_workers"), patch.object(i, "run"), \
+        with patch.object(i, "node_inputs", return_value="1" * 64), patch.object(i, "prepare_workers"), patch.object(i, "run"), \
              patch.object(i, "ssh") as ssh, patch.object(i, "restart_node") as restart:
             i.nodes()
         ssh.assert_not_called()
@@ -341,6 +399,307 @@ command() {
         git("add", "contract.yaml")
         git("commit", "-m", "base")
         return repo, git
+
+    @contextmanager
+    def simulated_nodes(self):
+        i = self.installer
+        repo, git = self.git_fixture()
+        contract = repo / "contracts/platform-production.yaml"
+        contract.parent.mkdir()
+        contract.write_text("spec: {}\n")
+        git("add", "contracts")
+        git("commit", "-m", "node input contract")
+        run = i.run
+
+        def simulate_run(args, **kwargs):
+            if args[0] == "git":
+                return run(args, **kwargs)
+            i.events.append(tuple(args))
+            return subprocess.CompletedProcess(args, 0, b"")
+
+        with patch.object(mod, "ROOT", repo), patch.object(i, "run", side_effect=simulate_run), redirect_stdout(io.StringIO()), \
+             patch.object(i, "ssh", side_effect=lambda address, script, **kw: i.events.append(("ssh", script))):
+            yield repo, git
+
+    def test_resume_skips_completed_nodes_with_same_inputs(self):
+        i = self.installer
+        i.cfg["network"]["idpRelay"] = True
+        with self.simulated_nodes() as (repo, git):
+            i.nodes()
+            self.assertIn(("systemctl", "restart", "docker"), i.events)
+            (repo / "readme").write_text("노드 입력 밖의 변경")
+            git("add", "readme")
+            git("commit", "-m", "docs")
+            i.events.clear()
+            i.resume = True
+            with redirect_stdout(io.StringIO()) as output:
+                i.nodes()
+            for name in (i.node_name, *dict(i.cfg["nodes"]["workers"])):
+                self.assertIn(f"[SKIP] {name}: 같은 노드 입력으로 이미 설정·재시작 완료(--resume)", output.getvalue())
+            self.assertTrue(all(e[:2] == ("get", "node") for e in i.events))
+
+    def test_resume_reruns_when_node_inputs_change(self):
+        i = self.installer
+        with self.simulated_nodes() as (repo, git):
+            i.nodes()
+            i.resume = True
+            for path in mod.NODE_INPUT_PATHS:
+                with self.subTest(path=path):
+                    file = repo / path if path.endswith(".yaml") else repo / path / "input"
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("new")
+                    git("add", path)
+                    git("commit", "-m", "change input")
+                    i.events.clear()
+                    i.nodes()
+                    self.assertEqual(sum(e[0] == "drain" for e in i.events), 1 + len(i.cfg["nodes"]["workers"]))
+            mod.atomic_env_update(self.env, {"INTERNAL_INTERFACE": "lan0"})
+            i.reload()
+            i.events.clear()
+            i.fail_drain = True
+            with self.assertRaises(mod.InstallError):
+                i.nodes()
+            self.assertEqual(json.loads((i.state / "install-progress.json").read_text())["nodesDone"], [])
+
+    def test_resume_does_not_skip_unready_or_cordoned_node(self):
+        i = self.installer
+        first, second = [name for name, _ in i.cfg["nodes"]["workers"]]
+        with self.simulated_nodes():
+            i.nodes()
+            i.resume = True
+            i.node(first)["status"]["conditions"][0]["status"] = "False"
+            i.node(second)["spec"]["unschedulable"] = True
+            i.node(i.node_name)["metadata"]["annotations"][mod.INSTALL_CORDON_ANNOTATION] = "false"
+            i.events.clear()
+            i.nodes()
+            self.assertEqual([e[1] for e in i.events if e[0] == "drain"], [first, second, i.node_name])
+            self.assertTrue(i.node(second)["spec"]["unschedulable"])
+            self.assertIn(("systemctl", "restart", "docker"), i.events)
+
+    def test_without_resume_all_nodes_restart(self):
+        i = self.installer
+        with self.simulated_nodes():
+            i.nodes()
+            i.events.clear()
+            i.nodes()
+            self.assertEqual([e[1] for e in i.events if e[0] == "drain"],
+                             [*dict(i.cfg["nodes"]["workers"]), i.node_name])
+
+    def test_failed_docker_check_resumes_control_only(self):
+        i = self.installer
+        workers = set(dict(i.cfg["nodes"]["workers"]))
+        with self.simulated_nodes():
+            i.nodes()
+            run = i.run
+
+            def fail_docker(args, **kwargs):
+                if args[-1] == "--check":
+                    raise mod.InstallError("Docker proxy check failed")
+                return run(args, **kwargs)
+
+            with patch.object(i, "run", side_effect=fail_docker), self.assertRaises(mod.InstallError):
+                i.nodes()
+            recorded = json.loads((i.state / "install-progress.json").read_text())
+            self.assertEqual(set(recorded["nodesDone"]), workers)
+            i.events.clear()
+            i.resume = True
+            i.nodes()
+            self.assertEqual([e[1] for e in i.events if e[0] == "drain"], [i.node_name])
+            self.assertIn(("systemctl", "restart", "docker"), i.events)
+
+    def test_progress_file_contains_no_env_values(self):
+        i = self.installer
+        self.env.write_text(EXAMPLE + "\n# private-env-content-fixture\n")
+        with self.simulated_nodes():
+            i.nodes()
+        path = i.state / "install-progress.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        content = path.read_text()
+        record = json.loads(content)
+        self.assertEqual(set(record), {"version", "nodeInputs", "nodesDone", "updatedAt"})
+        self.assertEqual(record["version"], 2)
+        self.assertRegex(record["nodeInputs"], "^[0-9a-f]{64}$")
+        self.assertEqual(set(record["nodesDone"]), {i.node_name, *dict(i.cfg["nodes"]["workers"])})
+        self.assertEqual(mod.datetime.fromisoformat(record["updatedAt"]).tzinfo, mod.timezone.utc)
+        for private in ("private-env-content-fixture", i.cfg["forgejo"]["repoURL"], i.cfg["nodes"]["controlIP"]):
+            self.assertNotIn(private, content)
+
+    def test_resume_plan_only_reads_progress(self):
+        i = self.installer
+        i.resume = True
+        with self.simulated_nodes(), redirect_stdout(io.StringIO()) as output:
+            i.plan()
+            path = i.state / "install-progress.json"
+            self.assertFalse(path.exists())
+            self.assertIn("기록 없음", output.getvalue())
+            i.nodes()
+            before = (path.read_bytes(), path.stat().st_mtime_ns)
+            i.events.clear()
+            with redirect_stdout(io.StringIO()) as plan:
+                i.plan()
+            self.assertEqual(i.events, [])
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+            self.assertIn("[PLAN] --resume", plan.getvalue())
+            self.assertIn(i.node_name, plan.getvalue())
+
+    def test_node_inputs_change_when_install_env_mapping_changes(self):
+        i = self.installer
+        with self.simulated_nodes():
+            baseline = i.node_inputs()
+            self.env.write_text(EXAMPLE + "\n# 출력에 영향을 주지 않는 주석\n")
+            i.reload()
+            self.assertEqual(i.node_inputs(), baseline)
+            mapping = mod.site.install_env(i.cfg)
+            current = f"INTERNAL_INTERFACE={i.cfg['interfaces']['internal']}\n"
+            self.assertIn(current, mapping)
+            for changed in (mapping.replace(current, "INTERNAL_INTERFACE=lan0\n"), mapping + "NEW_NODE_INPUT=a=b\n"):
+                with patch.object(mod.site, "install_env", return_value=changed):
+                    self.assertNotEqual(i.node_inputs(), baseline)
+
+    def test_node_inputs_ignore_site_install_env_snapshot_only(self):
+        i = self.installer
+        with self.simulated_nodes() as (repo, git):
+            directory = repo / "platform/network"
+            directory.mkdir(parents=True)
+            snapshot = directory / "site-install.env"
+            proxy = directory / "proxy.env"
+            snapshot.write_text("EXISTING_GATEWAY_TLS_READY=false\n")
+            proxy.write_text("PROXY=A\n")
+            git("add", "platform")
+            git("commit", "-m", "network inputs")
+            baseline = i.node_inputs()
+            snapshot.write_text("EXISTING_GATEWAY_TLS_READY=true\n")
+            git("commit", "-am", "TLS snapshot")
+            self.assertEqual(i.node_inputs(), baseline)
+            proxy.write_text("PROXY=B\n")
+            git("commit", "-am", "proxy update")
+            self.assertNotEqual(i.node_inputs(), baseline)
+            before_chmod = i.node_inputs()
+            git("update-index", "--chmod=+x", "platform/network/proxy.env")
+            git("commit", "-m", "mode only")
+            self.assertNotEqual(i.node_inputs(), before_chmod)
+
+    def test_v1_progress_record_triggers_full_rerun_with_info(self):
+        i = self.installer
+        i.resume = True
+        with self.simulated_nodes():
+            i.nodes()
+            path = i.state / "install-progress.json"
+            record = json.loads(path.read_text())
+            record["version"] = 1
+            path.write_text(json.dumps(record))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(i.completed_nodes(i.node_inputs()), set())
+            self.assertIn("[INFO] 설치 진행 기록 형식이 갱신되어 이번 적용은 모든 노드를 다시 설정합니다", out.getvalue())
+            self.assertEqual(err.getvalue(), "")
+            i.events.clear()
+            i.nodes()
+            restarted = [e[1] for e in i.events if e[0] == "drain"]
+            self.assertEqual(restarted, [*dict(i.cfg["nodes"]["workers"]), i.node_name])
+            self.assertEqual(json.loads(path.read_text())["version"], 2)
+            for invalid in ({"version": True}, {"version": 3}, {"version": 2, "nodesDone": "invalid"}):
+                path.write_text(json.dumps(invalid))
+                with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(i.completed_nodes(i.node_inputs()), set())
+                    self.assertIn("[WARN]", err.getvalue())
+
+    def test_irrelevant_fields_not_read_by_node_phase(self):
+        shell = (ROOT / "scripts/install/sadp-install.sh").read_text()
+        start = shell.index("if [[ ${PHASE} == node || ${PHASE} == all ]]")
+        end = shell.index("if [[ ${PHASE} == node ]]", start)
+        sources = {"sadp-install.sh --phase node": shell[start:end]}
+        tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "scripts/node"], cwd=ROOT).decode()
+        paths = tracked.rstrip("\0").split("\0") + [
+            "scripts/lib/node-interface-preflight.py", "scripts/lib/testbed-common.sh", "scripts/lib/diagnose.py"]
+        for path in paths:
+            sources[path] = (ROOT / path).read_text()
+        excluded = {"existingReady", "ACME_STAGING_VERIFIED", "TLS_ISSUER_MODE", *mod.NODE_IRRELEVANT_INSTALL_KEYS}
+        excluded.update(field for _, field in mod.NODE_IRRELEVANT_CONTRACT_FIELDS)
+        excluded.update(Path(path).name for path in mod.NODE_INPUT_EXCLUDED_FILES)
+        for path, source in sources.items():
+            for token in sorted(excluded):
+                with self.subTest(path=path, token=token):
+                    self.assertNotIn(token, source, f"{path}: {token}이 노드 입력 지문에서 제외되어 있음")
+
+    @contextmanager
+    def simulated_preflight(self):
+        i = self.installer
+        i.cfg["baseDomain"] = "fixture.invalid"
+        i.cfg["forgejo"]["repoURL"] = "https://fixture.invalid/repo"
+        i.cfg["registry"]["host"] = "fixture.invalid"
+        i.cfg["network"]["publicIP"] = "198.18.0.1"
+        i.cfg["installer"]["deployApps"] = False
+
+        def git(*args):
+            output = i.cfg["forgejo"]["revision"].encode() if args[0] == "branch" else b""
+            return subprocess.CompletedProcess(args, 0, output)
+
+        with patch.object(mod.os, "geteuid", return_value=0), patch.object(mod, "private_file"), \
+             patch.object(mod, "prepare_oidc_credentials"), patch.object(mod.shutil, "which", side_effect=lambda b: b), \
+             patch.object(i, "git", side_effect=git), patch.object(i, "run"):
+            yield
+
+    def test_single_preflight_accepts_installer_cordon_and_rejects_operator_cordon(self):
+        i = self.installer
+        i.cfg["nodes"].update(mode="single", workers=[])
+        node = i.node(i.node_name)
+        node["spec"]["unschedulable"] = True
+        with self.simulated_preflight():
+            with self.assertRaises(mod.InstallError) as caught:
+                i.preflight()
+            self.assertIn("kubectl uncordon", caught.exception.next_steps[0])
+            node["metadata"]["annotations"][mod.INSTALL_CORDON_ANNOTATION] = "true"
+            i.preflight()
+            for effect in ("NoSchedule", "NoExecute"):
+                node["spec"]["taints"] = [{"effect": effect}]
+                with self.subTest(effect=effect), self.assertRaises(mod.InstallError) as caught:
+                    i.preflight()
+                self.assertIn("taint", caught.exception.next_steps[0])
+
+    def test_missing_binaries_named_in_failure(self):
+        missing = {"helm", "jq", "git"}
+        with self.simulated_preflight(), patch.object(mod.shutil, "which", side_effect=lambda b: None if b in missing else b), \
+             self.assertRaises(mod.InstallError) as caught:
+            self.installer.preflight()
+        self.assertEqual(str(caught.exception), "필수 명령 없음: git, helm, jq")
+        self.assertIn("versions.lock.yaml", caught.exception.next_steps[0])
+
+    def test_ready_timeout_names_the_node_and_its_unit(self):
+        i = self.installer
+        for name, unit in ((i.node_name, "rke2-server"), (i.cfg["nodes"]["workers"][0][0], "rke2-agent")):
+            with self.subTest(name=name), patch.object(mod.time, "monotonic", side_effect=[0, 601]), \
+                 self.assertRaises(mod.InstallError) as caught:
+                mod.Installer.wait_node(i, name)
+            self.assertIn(f"kubectl describe node {name}", caught.exception.next_steps)
+            self.assertIn(f"journalctl -u {unit} -n 200", caught.exception.next_steps[1])
+            self.assertIn("--phase all --apply --resume", caught.exception.next_steps[2])
+
+    def test_subprocess_timeout_never_echoes_arguments(self):
+        args = ["git", "private-argument-fixture"]
+        with patch.object(mod.subprocess, "Popen") as process, patch.object(mod.os, "killpg"), \
+             self.assertRaises(mod.InstallError) as caught:
+            process.return_value.communicate.side_effect = subprocess.TimeoutExpired(args, 1)
+            self.installer.run(args, capture=True)
+        self.assertIn("git 단계 시간 초과", str(caught.exception))
+        self.assertNotIn("private-argument-fixture", str(caught.exception) + " ".join(caught.exception.next_steps))
+
+    def test_every_install_error_prints_next(self):
+        for error, code, steps in (
+            (mod.InstallError("실패"), 1, [f"sudo bash ./sadp --doctor --env-file {self.env}"]),
+            (mod.InstallError("실패", "실행 확인"), 1, ["실행 확인"]),
+            (mod.InstallError("실패", ("첫 작업", "다음 작업")), 1, ["첫 작업", "다음 작업"]),
+            (KeyboardInterrupt(), 130, ["kubectl get nodes", "--phase all --apply --resume"]),
+        ):
+            with self.subTest(error=error), patch.object(mod.sys, "argv", ["all", "--env-file", str(self.env), "--apply"]), \
+                 patch.object(mod.os, "geteuid", return_value=0), patch.object(mod.Installer, "install", side_effect=error), \
+                 patch.object(mod.signal, "signal"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(mod.main(), code)
+                failure, *actions = stderr.getvalue().splitlines()
+                self.assertTrue(failure.startswith("[FAIL] "))
+                self.assertEqual(len(actions), len(steps))
+                for line, step in zip(actions, steps):
+                    self.assertTrue(line.startswith("[NEXT] "))
+                    self.assertIn(step, line)
 
     def test_worker_archive_excludes_untracked_credentials(self):
         repo, _ = self.git_fixture()
@@ -447,6 +806,81 @@ command() {
                                 "verify-testbed.sh")
                     positions = [calls.index(item) for item in sequence]
                     self.assertEqual(positions, sorted(positions))
+
+
+class RenderedNodeInputsTest(unittest.TestCase):
+    ready = {"TLS_ISSUER_MODE": "production", "ACME_STAGING_VERIFIED": "true", "EXISTING_GATEWAY_TLS_READY": "true"}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name) / "repo"
+        subprocess.run(["git", "clone", "-q", "--local", str(ROOT), str(self.repo)], check=True)
+        self.env = self.repo / sadp_test_fixture.EXAMPLE_ENV
+        self.contract = self.repo / "contracts/platform-production.yaml"
+        self.installer = mod.Installer(self.env)
+        root = patch.object(mod, "ROOT", self.repo)
+        root.start()
+        self.addCleanup(root.stop)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                                       cwd=self.repo, text=True).strip()
+
+    def render_commit(self, changes):
+        # 같은 예제에서 매번 렌더하고 커밋해야 실제 publish 이후의 파일·계약을 비교할 수 있다.
+        self.env.write_text(EXAMPLE)
+        mod.atomic_env_update(self.env, changes)
+        sadp_test_fixture._render(self.repo)
+        self.git("add", "-A")
+        self.git("commit", "--allow-empty", "-qm", "render inputs")
+        self.installer.reload()
+        return self.installer.node_inputs()
+
+    def test_node_inputs_stable_across_tls_progress(self):
+        staging = self.render_commit({})
+        production = self.render_commit({"TLS_ISSUER_MODE": "production", "ACME_STAGING_VERIFIED": "true"})
+        self.assertIn("contracts/platform-production.yaml", self.git("diff", "--name-only", "HEAD^", "HEAD").splitlines())
+        https = self.render_commit(self.ready)
+        self.assertIn("platform/network/site-install.env", self.git("diff", "--name-only", "HEAD^", "HEAD").splitlines())
+        self.assertEqual(staging, production)
+        self.assertEqual(production, https)
+
+    def test_node_inputs_change_for_node_affecting_env(self):
+        baseline = self.render_commit(self.ready)
+        revision = self.git("rev-parse", "HEAD")
+        workers = mod.site.parse_env(self.env)["WORKER_NODES"]
+        renamed = "renamed-worker=" + workers.split("=", 1)[1]
+        for key, value in (("IDP_RELAY_ENABLED", "true"), ("GUARDED_INTERFACES", "spare0"),
+                           ("CLUSTER_UPSTREAM_DNS", "10.20.30.19:53"), ("WORKER_NODES", renamed),
+                           ("INTERNAL_INTERFACE", "lan0")):
+            with self.subTest(key=key):
+                self.git("switch", "--quiet", "--detach", revision)
+                self.assertNotEqual(self.render_commit({**self.ready, key: value}), baseline)
+
+    def test_node_inputs_change_for_contract_fields_read_by_node_scripts(self):
+        baseline = self.render_commit(self.ready)
+        revision = self.git("rev-parse", "HEAD")
+        values = mod.site.parse_env(self.env)
+        issuer_changes = {key: values[key].replace("idp.example.invalid", "other-idp.example.invalid")
+                          for key in ("OIDC_ISSUER", "OIDC_AUTHORIZATION_ENDPOINT", "OIDC_TOKEN_ENDPOINT", "OIDC_JWKS_URI")}
+        provided = {"TLS_SOURCE": "provided", "PROVIDED_CERTIFICATE_PATH": "wildcard/other.pem",
+                    "PROVIDED_PRIVATE_KEY_PATH": "wildcard/other-key.pem"}
+        for section, field, changes in (("tls", "source", provided), ("identityProvider", "issuer", issuer_changes)):
+            with self.subTest(section=section, field=field):
+                self.git("switch", "--quiet", "--detach", revision)
+                self.assertNotEqual(self.render_commit({**self.ready, **changes}), baseline)
+                value = mod.site.yaml.safe_load(self.contract.read_bytes())["spec"][section][field]
+                # 두 필드는 설치 env에도 들어간다. 계약 필드 하나만 커밋해도 지문이 달라져야 한다.
+                self.git("switch", "--quiet", "--detach", revision)
+                self.installer.reload()
+                contract = mod.site.yaml.safe_load(self.contract.read_bytes())
+                self.assertNotEqual(contract["spec"][section][field], value)
+                contract["spec"][section][field] = value
+                self.contract.write_text(mod.site.yaml.safe_dump(contract))
+                self.assertEqual(self.installer.node_inputs(), baseline)
+                self.git("commit", "-qam", "change only the contract field")
+                self.assertNotEqual(self.installer.node_inputs(), baseline)
 
 
 class OIDCCredentialsTest(unittest.TestCase):

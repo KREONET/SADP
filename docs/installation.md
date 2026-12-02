@@ -264,10 +264,28 @@ ACME는 staging 인증서의 현재 generation Ready를 확인한 뒤에만 prod
 재렌더·commit/push하고 Argo의 해당 revision 동기화를 기다립니다. OpenBao 초기화·명시적
 unseal, 서비스 Secret 설정, 선택한 이미지·앱 배포와 검수까지 이어집니다.
 
-중간 실패는 종료 코드 1로 중단됩니다. 원인을 해결한 뒤 같은 명령을 다시 실행하면 완료된
-TLS 단계는 유지하며 설치 단계를 다시 검증합니다. 노드 재시작은 다시 수행합니다. 이전 실패로
-cordon이 남은 노드는 자동 해제하지 않으므로 상태를 확인해 복구해야 합니다. Git commit 자체가
-실패해 생성물이 dirty로 남았으면 변경을 검토·정리한 뒤 재실행합니다.
+**중단 후 재실행** 시 기본 `--phase all --apply`는 완료된 TLS 단계를 유지하고 모든 노드를 다시
+설정·재시작합니다. 설치기는 drain 전에 `sadp.io/install-cordoned=true`를 표시합니다. 실패한
+노드는 cordon 상태로 두고, 다음 설치에서 표시를 이어받아 새 lease와 Ready를 확인한 뒤 uncordon하고
+표시를 지웁니다. 운영자가 미리 건 cordon은 유지합니다. single 서버에 운영자 cordon이나
+NoSchedule/NoExecute taint가 있으면 배치를 재개할 수 있는지 먼저 확인합니다.
+Git commit 실패로 생성물이 dirty 상태라면 변경을 검토·정리한 뒤 재실행합니다.
+
+완료한 노드를 건너뛰려면 control-plane에서 아래 명령으로 후보를 확인한 뒤 적용합니다.
+
+```bash
+sudo bash ./sadp --install --env-file /etc/sadp/site.env --phase all --resume
+sudo bash ./sadp --install --env-file /etc/sadp/site.env --phase all --apply --resume
+```
+
+`--resume`도 etcd snapshot과 생성물 렌더·Git 반영을 수행합니다. 적용 시 노드 설정 경로의 파일,
+`site.env`에서 만든 설치 환경변수, Git에 반영한 계약의 `spec`으로 지문을 계산합니다.
+TLS 진행값(`ACME_STAGING_VERIFIED`, `TLS_ISSUER_MODE`, `EXISTING_GATEWAY_TLS_READY`)만 바뀌면
+지문은 유지됩니다. 다른 설정 변경이 이 입력에 반영되면 모든 노드를 다시 설정합니다.
+지문이 같은 완료 노드는 현재 Ready이며 cordon과 설치기 표시가 모두 없을 때 건너뜁니다.
+control-plane을 건너뛰면 Squid·IdP relay 준비와 Docker 재시작도 생략합니다.
+완료 기록은 `${SADP_STATE_DIR:-/var/lib/sadp}/install-progress.json`에 `0600`으로 저장합니다.
+v1 기록이 있는 사이트는 v2로 갱신한 뒤 첫 적용에서 모든 노드를 다시 설정합니다.
 
 ## 설치 입력 방식 선택
 

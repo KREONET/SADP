@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	forgejoTimeout   = 20 * time.Second
-	forgejoQueueSize = 256
-	forgejoMaxTries  = 4
+	forgejoTimeout          = 20 * time.Second
+	forgejoQueueSize        = 256
+	forgejoMaxTries         = 4
+	inFlightRequeueInterval = 30 * time.Second
 
 	// 포털이 소유한 파일만 갱신·삭제한다. 브랜치는 main에서 갈라지므로 이 표식이
 	// 없는 기존 파일을 PUT으로 바꾸면 platform 내장 앱까지 덮어쓸 수 있다.
@@ -519,24 +520,76 @@ func (f *forgejoClient) findPullRequest(ctx context.Context, branch string) (*pu
 func (f *forgejoClient) enqueue(requestID string) error {
 	f.queueMu.Lock()
 	defer f.queueMu.Unlock()
-	if f.queued == nil {
-		f.queued = make(map[string]struct{})
-	}
-	if _, exists := f.queued[requestID]; exists {
-		if f.processing != nil && f.processing[requestID] {
-			if f.rerun == nil {
-				f.rerun = make(map[string]bool)
-			}
-			f.rerun[requestID] = true
+	if f.processing[requestID] {
+		if f.rerun == nil {
+			f.rerun = make(map[string]bool)
 		}
-		return nil
+		f.rerun[requestID] = true
+	}
+	_, err := f.enqueueIfIdleLocked(requestID)
+	return err
+}
+
+// 주기 재큐와 삭제 재요청은 새 상태 전이가 아니므로 처리 중인 요청에 rerun을 남기지 않는다.
+func (f *forgejoClient) enqueueIfIdle(requestID string) (bool, error) {
+	f.queueMu.Lock()
+	defer f.queueMu.Unlock()
+	return f.enqueueIfIdleLocked(requestID)
+}
+
+func (f *forgejoClient) enqueueIfIdleLocked(requestID string) (bool, error) {
+	if _, exists := f.queued[requestID]; exists {
+		return false, nil
 	}
 	select {
 	case f.queue <- requestID:
+		if f.queued == nil {
+			f.queued = make(map[string]struct{})
+		}
 		f.queued[requestID] = struct{}{}
-		return nil
+		return true, nil
 	default:
-		return errors.New("PR 처리 대기열이 가득 찼습니다")
+		return false, errors.New("PR 처리 대기열이 가득 찼습니다")
+	}
+}
+
+// 목록 조회 뒤 워커가 실패나 승인 대기로 전환하고 queued를 지웠을 수 있다.
+// 현재 상태 확인부터 등록까지 잠가 오래된 목록이 그 작업을 다시 시작하지 않게 한다.
+func (f *forgejoClient) requeueIfInFlight(id string) (bool, error) {
+	f.store.mu.Lock()
+	defer f.store.mu.Unlock()
+	if !inFlightRequest(f.store.byID[id]) {
+		return false, nil
+	}
+	return f.enqueueIfIdle(id)
+}
+
+func (f *forgejoClient) requeueInFlight() (queued, deferred int) {
+	ids := f.store.inFlight()
+	for i, id := range ids {
+		added, err := f.requeueIfInFlight(id)
+		if err != nil {
+			return queued, len(ids) - i
+		}
+		if added {
+			queued++
+		}
+	}
+	return queued, 0
+}
+
+func (f *forgejoClient) watchInFlight(ctx context.Context) {
+	ticker := time.NewTicker(inFlightRequeueInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, deferred := f.requeueInFlight(); deferred > 0 {
+				f.logger.Printf("미처리 요청 %d건을 다시 대기열에 넣지 못함(다음 주기 재시도)", deferred)
+			}
+		}
 	}
 }
 

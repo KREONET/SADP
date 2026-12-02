@@ -46,8 +46,10 @@ ok() { printf '[OK]   %s\n' "$*"; }
 for command in git python3; do
   command -v "${command}" >/dev/null 2>&1 || die "필수 명령을 찾을 수 없음: ${command}"
 done
-[[ -d .git && -r VERSION && -r versions.lock.yaml ]] \
-  || die "SADP Git checkout 루트에서 실행해야 함"
+[[ "$(git rev-parse --show-toplevel 2>/dev/null)" == "$(pwd -P)" && -r VERSION && -r versions.lock.yaml ]] || {
+  printf '[FAIL] SADP Git checkout 루트에서 실행해야 함\n[NEXT] SADP checkout 루트에서 bash ./sadp --update-sadp 실행\n' >&2
+  exit 1
+}
 [[ ${BRANCH} =~ ^[A-Za-z0-9._/-]+$ && ${BRANCH} != -* && ${BRANCH} != */../* ]] \
   || die "안전하지 않은 branch 이름: ${BRANCH}"
 

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import sadp_test_fixture  # noqa: E402
@@ -75,6 +76,7 @@ def check(
     contains: tuple[str, ...],
     *,
     absent: tuple[str, ...] = (),
+    next_step: str | None = None,
     env: dict[str, str] | None = None,
 ) -> None:
     global PASSED, FAILED
@@ -86,6 +88,10 @@ def check(
         result.returncode == expected
         and all(item in output for item in contains)
         and not any(item in output for item in absent)
+        and (next_step is None or (
+            "[FAIL]" in result.stderr
+            and any(line.startswith("[NEXT] ") and next_step in line for line in result.stderr.splitlines())
+        ))
     ):
         PASSED += 1
         print(f"[OK]   {label}")
@@ -314,6 +320,84 @@ check(
     ("role=agent",),
     absent=("IdP discovery",),
     env=environment(MOCK_DISCOVERY_OVERRIDE=json.dumps({"issuer": "https://wrong.invalid/"})),
+)
+
+install = ["bash", "./sadp", "--install", "--env-file", str(ENV_FILE)]
+check(
+    "SI-14 site.env가 없으면 질문형 생성 방법을 stderr에 안내",
+    ["bash", "./sadp", "--install", "--env-file", str(MOCK_DIR / "nonexistent.env")],
+    1, ("site.env 파일이 없음",), next_step="--interactive",
+)
+check(
+    "SI-15 --resume은 다른 phase에 적용되지 않음",
+    [*install, "--phase", "render", "--resume"],
+    2, ("--resume은 --phase all과 함께 사용하십시오",), next_step="--phase all",
+)
+check(
+    "SI-16 --resume-draft는 --interactive가 필요",
+    [*install, "--resume-draft"], 2, ("--resume-draft",), next_step="--interactive",
+)
+with tempfile.TemporaryDirectory() as tmp:
+    bin_dir = pathlib.Path(tmp) / "bin"
+    bin_dir.mkdir()
+    for tool in ("bash", "dirname", "cat"):
+        (bin_dir / tool).symlink_to(shutil.which(tool))
+    # CI가 root여도 권한 거부를 확인하고, 개발 머신의 helm 설치 여부와 격리한다.
+    (bin_dir / "id").write_text("#!/bin/sh\necho 1000\n")
+    (bin_dir / "id").chmod(0o755)
+    python = bin_dir / "python3"
+    python.write_text(
+        """#!/bin/sh
+case "$1" in
+  scripts/install/sadp-install-all.py|scripts/install/sadp-install-wizard.py)
+    printf '<%s>\\n' "$@"
+    exit 0 ;;
+esac
+for option in "$@"; do
+  case "$option" in
+    --write) echo UNEXPECTED_WRITE >&2; exit 1 ;;
+    --print-install-env)
+      if [ "${FAIL_EXTRACTION:-}" = true ]; then echo 'echo UNVALIDATED_ENV'; exit 1; fi ;;
+  esac
+done
+exec "$TEST_PYTHON" "$@"
+"""
+    )
+    python.chmod(0o755)
+    env = {**environment(), "PATH": str(bin_dir), "TEST_PYTHON": sys.executable}
+    check(
+        "SI-17 비root node 적용은 sudo 재실행 명령을 안내",
+        [*install, "--phase", "node", "--apply"], 1, ("root",), next_step="sudo bash ./sadp", env=env,
+    )
+    check(
+        "SI-18 --phase all은 --resume을 통합 설치기에 전달",
+        [*install, "--phase", "all", "--skip-idp-verify", "--resume"], 0,
+        ("<scripts/install/sadp-install-all.py>", "<--resume>"), env=env,
+    )
+    check(
+        "SI-19 --interactive는 초안 재개와 all 설치 재개를 wizard에 각각 전달",
+        [*install, "--interactive", "--phase", "all", "--resume-draft", "--resume"], 0,
+        ("<scripts/install/sadp-install-wizard.py>", "<--resume-draft>", "<--resume>"), env=env,
+    )
+    check(
+        "SI-20 설치 입력 추출이 실패하면 부분 출력을 실행하지 않음",
+        [*install, "--phase", "render", "--skip-idp-verify"], 1, ("설치 입력 추출 실패",),
+        next_step="--check", absent=("UNVALIDATED_ENV",), env={**env, "FAIL_EXTRACTION": "true"},
+    )
+    render_env = pathlib.Path(tmp) / "site.env"
+    render_env.write_text(ENV_FILE.read_text().replace("example.invalid", "example.test")
+                          .replace("PUBLIC_IP=203.0.113.10", "PUBLIC_IP=198.18.0.10"))
+    version = yaml.safe_load((ROOT / "versions.lock.yaml").read_text())["delivery"]["helm"]
+    check(
+        "SI-21 helm이 없으면 render 적용에서 configure-site --write를 호출하기 전에 중단",
+        ["bash", "./sadp", "--install", "--env-file", str(render_env), "--phase", "render",
+         "--skip-idp-verify", "--apply"],
+        1, ("렌더 회귀 검사", "docs/installation.md"), next_step=f"helm {version} 설치",
+        absent=("UNEXPECTED_WRITE", "site.env에서 계약과 전체 생성물 렌더"), env=env,
+    )
+check(
+    "SI-22 설치 셸에 복구 안내 없는 die 호출이 없음",
+    ["grep", "-Eq", r'\bdie[[:space:]]+"', "scripts/install/sadp-install.sh"], 1, (),
 )
 
 shutil.rmtree(MOCK_DIR, ignore_errors=True)

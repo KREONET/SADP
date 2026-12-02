@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import getpass
+import hashlib
 import warnings
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -25,9 +28,22 @@ spec = importlib.util.spec_from_file_location("configure_site", ROOT / "scripts/
 site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
 
+INSTALL_CORDON_ANNOTATION = "sadp.io/install-cordoned"
+NODE_INPUT_PATHS = ("rke", "platform/network", "platform/dns", "scripts/node", "scripts/install",
+                    "scripts/lib", "versions.lock.yaml")
+# 노드 단계는 생성된 스냅샷 대신 --print-install-env를 평가한다. 클러스터의 TLS 진행만으로
+# 노드를 다시 시작하지 않되, 새 파일·키·계약 필드는 기본적으로 지문에 들어가야 한다.
+NODE_INPUT_EXCLUDED_FILES = frozenset({"platform/network/site-install.env"})
+NODE_IRRELEVANT_INSTALL_KEYS = frozenset({"EXISTING_GATEWAY_TLS_READY"})
+NODE_IRRELEVANT_CONTRACT_FIELDS = (("tls", "issuerMode"), ("gateway", "routeListener"))
+NODE_INPUTS_VERSION = 2
+CERTIFICATE_NEXT = ("sudo bash ./sadp --verify-d5", "sudo bash ./sadp --preflight-dns01")
+
 
 class InstallError(Exception):
-    pass
+    def __init__(self, message, next_steps=()):
+        super().__init__(message)
+        self.next_steps = (next_steps,) if isinstance(next_steps, str) else tuple(next_steps)
 
 
 def private_file(path: Path) -> None:
@@ -117,10 +133,15 @@ def atomic_env_update(path: Path, changes: dict[str, str]) -> None:
         else:
             lines.append(line)
     lines.extend(f"{key}={value}" for key, value in remaining.items())
-    fd, name = tempfile.mkstemp(prefix=".sadp-env-", dir=path.parent)
+    atomic_write(path, "\n".join(lines) + "\n")
+
+
+def atomic_write(path: Path, content: str) -> None:
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as handle:
-            handle.write("\n".join(lines) + "\n")
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(name, path)
@@ -135,14 +156,18 @@ def atomic_env_update(path: Path, changes: dict[str, str]) -> None:
 
 
 class Installer:
-    def __init__(self, env_file: Path, node_name: str = ""):
+    def __init__(self, env_file: Path, node_name: str = "", *, resume=False):
         self.env_file = env_file.absolute()
         self.node_name = node_name or socket.gethostname().split(".")[0]
         self.reload()
         self.process_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
         self.kubectl = [os.environ.get("KUBECTL_BIN", "/var/lib/rancher/rke2/bin/kubectl"),
                         "--kubeconfig", os.environ.get("KUBECONFIG_PATH", "/etc/rancher/rke2/rke2.yaml")]
-        self.state = Path(os.environ.get("SADP_STATE_DIR", "/var/lib/sadp"))
+        self.state = Path(os.environ.get("SADP_STATE_DIR") or "/var/lib/sadp")
+        self.resume = resume
+
+    def resume_command(self):
+        return f"sudo bash ./sadp --install --env-file {shlex.quote(str(self.env_file))} --phase all --apply --resume"
 
     def reload(self):
         self.cfg = site.validate(site.parse_env(self.env_file))
@@ -156,7 +181,7 @@ class Installer:
                                    stderr=subprocess.PIPE if capture else None)
         try:
             stdout, stderr = process.communicate(input, timeout=timeout)
-        except BaseException:
+        except BaseException as error:
             # timeout 뒤 손자 설치기가 남으면 재실행과 겹칠 수 있어 로컬 프로세스 그룹을 함께 끝낸다.
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -166,6 +191,10 @@ class Installer:
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+            if isinstance(error, subprocess.TimeoutExpired):
+                # TimeoutExpired의 문자열에는 원격 URL·스크립트까지 포함된 argv가 들어간다.
+                raise InstallError(f"{Path(command[0]).name} 단계 시간 초과",
+                                   ("위 출력의 [FAIL]/[NEXT]를 먼저 확인하십시오", self.resume_command())) from error
             raise
         result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         if check and result.returncode:
@@ -179,13 +208,14 @@ class Installer:
             if tuple(command) in service_actions:
                 unit, action = service_actions[tuple(command)]
                 raise InstallError(
-                    f"{unit}.service {action} 실패(exit={result.returncode}); 후속 단계 중단. "
-                    f"확인: sudo systemctl show {unit} -p LoadState -p ActiveState -p SubState. "
-                    + ("RKE2가 설치되고 실행 중인 control-plane에서 실행해야 합니다."
-                       if unit == "rke2-server" else
-                       "Docker 서비스 설치·실행 여부를 확인하십시오. RKE2의 containerd와 별개입니다.")
+                    f"{unit}.service {action} 실패(exit={result.returncode})",
+                    (f"sudo systemctl show {unit} -p LoadState -p ActiveState -p SubState",
+                     "RKE2가 설치되고 실행 중인 control-plane에서 실행해야 합니다."
+                     if unit == "rke2-server" else
+                     "Docker 서비스 설치·실행 여부를 확인하십시오. RKE2의 containerd와 별개입니다.")
                 )
-            raise InstallError(f"{Path(str(args[0])).name} 단계 실패(exit={result.returncode}); 후속 단계 중단")
+            raise InstallError(f"{Path(command[0]).name} 단계 실패(exit={result.returncode}); 후속 단계 중단",
+                               ("위 출력의 [FAIL]/[NEXT]를 먼저 처리하십시오", self.resume_command()))
         return result
 
     def git(self, *args, check=True):
@@ -196,40 +226,114 @@ class Installer:
         output = ((result.stderr or b"") + (result.stdout or b"")).decode("utf-8", errors="replace").lower()
         categories = (
             (("could not read username", "could not read password", "terminal prompts disabled"),
-             "Git 인증정보를 읽을 수 없음. SADP_GIT_PUSH_TOKEN_FILE 또는 root 계정의 credential helper를 확인하십시오"),
+             "Git 인증정보를 읽을 수 없음", "SADP_GIT_PUSH_TOKEN_FILE 또는 root 계정의 credential helper를 확인하십시오"),
             (("authentication failed", "invalid username or password", "http basic: access denied", "error: 401"),
-             "Git 인증 거부. 토큰 유효기간과 SADP_ARGO_REPO_USERNAME을 확인하십시오"),
+             "Git 인증 거부", "토큰 유효기간과 SADP_ARGO_REPO_USERNAME을 확인하십시오"),
             (("protected branch", "protected-branch", "error: 403", "not allowed to push", "write access to repository not granted"),
-             "저장소 쓰기 또는 branch 권한 거부. 토큰의 저장소 쓰기 권한과 branch 보호 설정을 확인하십시오"),
+             "저장소 쓰기 또는 branch 권한 거부", "토큰의 저장소 쓰기 권한과 branch 보호 설정을 확인하십시오"),
             (("repository not found", "does not appear to be a git repository"),
-             "저장소 주소 또는 접근 권한 확인 필요. FORGEJO_REPO_URL과 토큰의 대상 저장소를 확인하십시오"),
+             "저장소 주소 또는 접근 권한 확인 필요", "FORGEJO_REPO_URL과 토큰의 대상 저장소를 확인하십시오"),
             (("could not resolve host", "could not resolve proxy"),
-             "Git 서버 또는 프록시 DNS 조회 실패. control-plane의 DNS와 프록시 설정을 확인하십시오"),
+             "Git 서버 또는 프록시 DNS 조회 실패", "control-plane의 DNS와 프록시 설정을 확인하십시오"),
             (("ssl certificate problem", "certificate verify failed", "server certificate verification failed"),
-             "Git 서버 TLS 인증서 검증 실패. 서버 인증서와 신뢰 CA를 확인하십시오"),
+             "Git 서버 TLS 인증서 검증 실패", "서버 인증서와 신뢰 CA를 확인하십시오"),
             (("failed to connect", "connection timed out", "connection refused", "no route to host"),
-             "Git 서버 연결 실패. control-plane의 네트워크와 Git 서버 상태를 확인하십시오"),
+             "Git 서버 연결 실패", "control-plane의 네트워크와 Git 서버 상태를 확인하십시오"),
             (("non-fast-forward", "fetch first"),
-             "원격 branch가 앞서 있음. 원격 변경을 확인하고 통합한 뒤 재실행하십시오(force push하지 않음)"),
+             "원격 branch가 앞서 있음", "원격 변경을 확인하고 통합한 뒤 재실행하십시오(force push하지 않음)"),
         )
-        reason = "Git 저장소·인증·네트워크 확인 필요. 서버 오류 원문은 자격증명 보호를 위해 출력하지 않습니다"
-        for patterns, message in categories:
+        reason = "Git 저장소·인증·네트워크 확인 필요"
+        guidance = "FORGEJO_REPO_URL과 Git 자격증명 및 control-plane의 네트워크를 확인하십시오"
+        for patterns, message, action in categories:
             if any(pattern in output for pattern in patterns):
-                reason = message
+                reason, guidance = message, action
                 break
         operation = args[0] if args and args[0] in {
-            "push", "status", "branch", "check-ref-format", "rev-parse", "archive", "add", "diff", "commit"
+            "push", "status", "branch", "check-ref-format", "rev-parse", "ls-tree", "show", "archive", "add", "diff", "commit"
         } else "작업"
         if operation == "push" and "--dry-run" in args:
             operation = "push 사전 검사(dry-run)"
-        raise InstallError(f"Git {operation} 실패(exit={result.returncode}): {reason}; 후속 단계 중단")
+        raise InstallError(f"Git {operation} 실패(exit={result.returncode}): {reason}", guidance)
 
     def kctl(self, *args, **kwargs):
         return self.run([*self.kubectl, *args], **kwargs)
 
+    def node_inputs(self):
+        listing = self.git("ls-tree", "-r", "-z", "HEAD", "--", *NODE_INPUT_PATHS).stdout
+        files = {}
+        for entry in listing.decode(errors="surrogateescape").split("\0")[:-1]:
+            metadata, path = entry.split("\t", 1)
+            mode, _, object_id = metadata.split()
+            if path not in NODE_INPUT_EXCLUDED_FILES:
+                files[path] = f"{mode} {object_id}"
+
+        install_env = {}
+        for line in site.install_env(self.cfg).splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            key, value = line.split("=", 1)
+            if key not in NODE_IRRELEVANT_INSTALL_KEYS:
+                install_env[key] = value
+
+        published = self.git("show", "HEAD:contracts/platform-production.yaml").stdout
+        try:
+            contract_spec = deepcopy(site.yaml.safe_load(published)["spec"])
+            for section, field in NODE_IRRELEVANT_CONTRACT_FIELDS:
+                contract_spec.get(section, {}).pop(field, None)
+            inputs = {"version": NODE_INPUTS_VERSION, "files": files,
+                      "installEnv": install_env, "contractSpec": contract_spec}
+            encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
+        except (site.yaml.YAMLError, KeyError, AttributeError, TypeError, ValueError) as error:
+            # YAML 예외 원문에는 private 값과 문제가 생긴 줄이 들어갈 수 있다.
+            raise InstallError("노드 입력 지문을 계산할 수 없음",
+                               "HEAD의 contracts/platform-production.yaml에서 spec 형식을 확인하십시오") from error
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def completed_nodes(self, fingerprint):
+        path = self.state / "install-progress.json"
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_uid != os.geteuid()):
+                print("[WARN] 설치 진행 기록의 소유자 또는 권한을 확인할 수 없어 노드 단계를 다시 수행합니다", file=sys.stderr)
+                return set()
+            progress = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return set()
+        except ValueError:
+            progress = None
+        version = progress.get("version") if isinstance(progress, dict) else None
+        if type(version) is int and version == 1:
+            print("[INFO] 설치 진행 기록 형식이 갱신되어 이번 적용은 모든 노드를 다시 설정합니다", flush=True)
+            return set()
+        if (type(version) is not int or version != NODE_INPUTS_VERSION
+                or not isinstance(progress.get("nodesDone"), list)
+                or not all(isinstance(name, str) for name in progress["nodesDone"])):
+            print("[WARN] 설치 진행 기록 형식을 확인할 수 없어 노드 단계를 다시 수행합니다", file=sys.stderr)
+            return set()
+        if progress.get("nodeInputs") != fingerprint:
+            return set()
+        # 손상되었거나 이전 구성에만 있던 이름을 출력이나 새 기록에 옮기지 않는다.
+        names = {self.cfg["nodes"]["controlHostname"], *dict(self.cfg["nodes"]["workers"])}
+        return names.intersection(progress["nodesDone"])
+
+    def save_progress(self, fingerprint, completed):
+        progress = {"version": NODE_INPUTS_VERSION, "nodeInputs": fingerprint, "nodesDone": sorted(completed),
+                    "updatedAt": datetime.now(timezone.utc).isoformat()}
+        atomic_write(self.state / "install-progress.json", json.dumps(progress) + "\n")
+
     def plan(self):
         print("[PLAN] env 검증 → etcd snapshot → 생성물 렌더·검사·Git commit/push", flush=True)
         print("[PLAN] Squid 준비 → 노드별 drain·설정·RKE2 재시작·Ready·uncordon → Docker 재시작", flush=True)
+        if self.resume:
+            candidates = "기록 없음"
+            if (self.state / "install-progress.json").exists():
+                if shutil.which("git"):
+                    candidates = ", ".join(sorted(self.completed_nodes(self.node_inputs()))) or "일치하는 기록 없음"
+                else:
+                    candidates = "Git 설치 후 입력 지문 확인 필요"
+            print(f"[PLAN] --resume 건너뛸 노드 후보(현재 HEAD 기준): {candidates}", flush=True)
+            print("[PLAN] 적용 시 publish 후 입력 지문과 각 노드의 Ready·cordon·annotation을 확인합니다", flush=True)
         print("[PLAN] 플랫폼 → staging/production Certificate 확인·env 갱신·재렌더/push → HTTPS", flush=True)
         print("[PLAN] OpenBao 초기화·unseal → 서비스·이미지·앱 → 선택한 acceptance", flush=True)
         shared = self.cfg["identityProvider"].get("sharedClientID")
@@ -260,14 +364,18 @@ class Installer:
             raise InstallError("문서 전용 PUBLIC_IP를 실제 설치에 사용할 수 없음")
         if "example.invalid" in c["registry"]["host"]:
             raise InstallError("예제 Registry를 실제 설치에 사용할 수 없음")
+        required = ("bash", "git", "helm", "openssl", "jq", "systemctl", "tar")
+        missing = [binary for binary in required if shutil.which(binary) is None]
+        if missing:
+            raise InstallError("필수 명령 없음: " + ", ".join(missing),
+                               "누락된 명령을 설치하고 같은 명령을 다시 실행하십시오(Helm 버전은 versions.lock.yaml delivery.helm)")
         branch = c["forgejo"]["revision"]
         self.git("check-ref-format", "--branch", branch)
         if self.git("branch", "--show-current").stdout.decode().strip() != branch:
-            raise InstallError("현재 Git branch는 FORGEJO_REVISION과 같아야 함(자동 branch 전환 없음)")
+            raise InstallError("현재 Git branch는 FORGEJO_REVISION과 같아야 함(자동 branch 전환 없음)",
+                               f"git switch {shlex.quote(branch)} 후 같은 명령을 다시 실행하십시오")
         if self.git("status", "--porcelain").stdout:
-            raise InstallError("all은 깨끗한 worktree가 필요함; 기존 변경을 먼저 검토·commit해야 함")
-        for binary in ("bash", "git", "helm", "openssl", "jq", "systemctl", "tar"):
-            self.run(["bash", "-c", 'command -v "$1" >/dev/null', "bash", binary], capture=True)
+            raise InstallError("all은 깨끗한 worktree가 필요함", "git status로 변경을 검토하고 commit 또는 stash 후 재실행하십시오")
         for key in ("argoRepoTokenFile", "registryPullDockerconfig", "registryPushDockerconfig"):
             needed = c["installer"]["gitops"] if key == "argoRepoTokenFile" else c["installer"]["deployApps"]
             if needed:
@@ -293,20 +401,30 @@ class Installer:
                   *self.interface_check_args(c["nodes"]["controlIP"], worker=False)])
         nodes = json.loads(self.kctl("get", "nodes", "-o", "json", capture=True).stdout)["items"]
         expected = {c["nodes"]["controlHostname"]: c["nodes"]["controlIP"], **dict(c["nodes"]["workers"])}
+        topology_next = ("kubectl get nodes -o wide 결과를 site.env의 CONTROL_PLANE_HOSTNAME·CONTROL_PLANE_IP·WORKER_NODES와 대조하십시오",
+                         f"sudo bash ./sadp --install-wizard --repair --output {shlex.quote(str(self.env_file))}")
         if {n["metadata"]["name"] for n in nodes} != set(expected):
-            raise InstallError("실제 Node 이름과 env의 server/worker 목록이 다름")
+            raise InstallError("실제 Node 이름과 env의 server/worker 목록이 다름", topology_next)
         for node in nodes:
+            name = node["metadata"]["name"]
             labels = node["metadata"].get("labels", {})
             is_server = any(key in labels for key in ("node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master"))
-            if is_server != (node["metadata"]["name"] == c["nodes"]["controlHostname"]):
-                raise InstallError("Node 역할과 env의 server/worker 목록이 다름")
-            if not any(a.get("type") == "InternalIP" and a.get("address") == expected[node["metadata"]["name"]]
+            if is_server != (name == c["nodes"]["controlHostname"]):
+                raise InstallError("Node 역할과 env의 server/worker 목록이 다름", topology_next)
+            if not any(a.get("type") == "InternalIP" and a.get("address") == expected[name]
                        for a in node.get("status", {}).get("addresses", [])):
-                raise InstallError("Node InternalIP와 env가 다름")
-            if c["nodes"]["mode"] == "single" and (node.get("spec", {}).get("unschedulable") or any(
-                    t.get("effect") in ("NoSchedule", "NoExecute") for t in node.get("spec", {}).get("taints", []))):
-                raise InstallError("single 서버가 cordon 또는 차단 taint 상태임; 자동으로 배치 정책을 바꾸지 않음")
-        self.kctl("wait", "node", "--all", "--for=condition=Ready", "--timeout=3m")
+                raise InstallError("Node InternalIP와 env가 다름", topology_next)
+            if c["nodes"]["mode"] == "single":
+                spec = node.get("spec", {})
+                if any(t.get("effect") in ("NoSchedule", "NoExecute") for t in spec.get("taints", [])):
+                    raise InstallError("single 서버가 차단 taint 상태임",
+                                       f"kubectl describe node {name}으로 taint의 용도를 확인하고 제거 여부를 결정하십시오")
+                if spec.get("unschedulable") and not self.installer_cordoned(node):
+                    raise InstallError("single 서버가 운영자 cordon 상태임",
+                                       f"운영자 cordon 의도를 확인하고 배치를 재개할 때 kubectl uncordon {name}을 실행하십시오")
+        if self.kctl("wait", "node", "--all", "--for=condition=Ready", "--timeout=3m", capture=True, check=False).returncode:
+            raise InstallError("사전 검사에서 모든 Node의 Ready를 확인하지 못함",
+                               ("kubectl get nodes 후 Ready가 아닌 노드에서 RKE2 서비스 상태를 확인하십시오", self.resume_command()))
 
     def publish(self):
         print("[INFO] env 렌더·회귀 검사 후 사이트 branch 반영", flush=True)
@@ -339,7 +457,8 @@ class Installer:
                              "-o", "ConnectTimeout=10", f"{user}@{address}", shlex.join(remote)],
                             input=input, capture=capture)
         except InstallError as error:
-            raise InstallError(f"SSH 대상={user}@{address}: {error}") from error
+            target = next((name for name, ip in self.cfg["nodes"]["workers"] if ip == address), "worker")
+            raise InstallError(f"SSH 대상={target}: {error}", error.next_steps) from error
 
     def interface_check_args(self, address, *, worker):
         interfaces = self.cfg["interfaces"]
@@ -362,21 +481,25 @@ class Installer:
         ]
         lines = []
         for label, command, guidance in checks:
-            failure = shlex.quote(f"[FAIL] worker {name}: {label} 검사 실패. {guidance}")
+            failure = shlex.quote(f"[FAIL] worker {name}: {label} 검사 실패\n[NEXT] {guidance}")
             success = shlex.quote(f"[OK] worker {name}: {label}")
             lines.append(f"if ! {command} >/dev/null 2>&1; then printf '%s\\n' {failure} >&2; exit 1; fi")
             lines.append(f"printf '%s\\n' {success}")
-        print(f"[INFO] worker 사전 검사: {name} ({address})", flush=True)
+        print(f"[INFO] worker 사전 검사: {name}", flush=True)
         self.ssh(address, "\n".join(lines))
         source = (ROOT / "scripts/lib/node-interface-preflight.py").read_text()
         self.ssh(address, shlex.join(["python3", "-c", source, *self.interface_check_args(address, worker=True)]))
 
-    def prepare_workers(self):
+    def prepare_workers(self, workers=None):
+        if workers is None:
+            workers = self.cfg["nodes"]["workers"]
+        if not workers:
+            return
         revision = self.git("rev-parse", "HEAD").stdout.decode().strip()
         self.remote_root = f"/var/lib/sadp/install-node/{revision}"
         # git archive는 ignored env·개인키·빌드 cache를 싣지 않는다. env는 별도 root-only 파일이다.
-        archive = self.git("archive", "HEAD").stdout if self.cfg["nodes"]["workers"] else b""
-        for name, address in self.cfg["nodes"]["workers"]:
+        archive = self.git("archive", "HEAD").stdout
+        for _, address in workers:
             target = shlex.quote(self.remote_root)
             self.ssh(address, f"umask 077; mkdir -p {target}; tar -xf - -C {target}", input=archive)
             self.ssh(address, f"umask 077; cat > {target}/install.env", input=self.env_file.read_bytes())
@@ -386,9 +509,7 @@ class Installer:
         self.ssh(address, f"cd {root}; bash scripts/install/sadp-install.sh --env-file {root}/install.env "
                           f"--phase node --node-name {shlex.quote(name)} --apply")
 
-    def nodes(self):
-        workers = self.cfg["nodes"]["workers"]
-        self.prepare_workers()
+    def prepare_egress(self):
         squid = self.cfg["network"]["squidIP"]
         # Envoy Gateway는 Squid를 쓰지 않으므로 외부 IdP 경로는 같은 egress 호스트의 SNI relay가 준다.
         relay = self.cfg["network"].get("idpRelay", False)
@@ -397,20 +518,57 @@ class Installer:
             if relay:
                 self.run(["bash", "scripts/node/install-idp-relay.sh", "--apply"])
         else:
-            for _, address in workers:
+            for _, address in self.cfg["nodes"]["workers"]:
                 if address == squid:
                     self.ssh(address, f"cd {shlex.quote(self.remote_root)}; bash scripts/node/install-squid-egress.sh")
                     if relay:
                         self.ssh(address, f"cd {shlex.quote(self.remote_root)}; bash scripts/node/install-idp-relay.sh --apply")
+
+    @staticmethod
+    def installer_cordoned(node):
+        return node["metadata"].get("annotations", {}).get(INSTALL_CORDON_ANNOTATION) == "true"
+
+    def can_skip(self, name):
+        node = json.loads(self.kctl("get", "node", name, "-o", "json", capture=True).stdout)
+        return (not node.get("spec", {}).get("unschedulable")
+                and INSTALL_CORDON_ANNOTATION not in node["metadata"].get("annotations", {})
+                and any(c.get("type") == "Ready" and c.get("status") == "True"
+                        for c in node.get("status", {}).get("conditions", [])))
+
+    def nodes(self):
+        fingerprint = self.node_inputs()
+        recorded = self.completed_nodes(fingerprint) if self.resume else set()
+        completed = {name for name in sorted(recorded) if self.can_skip(name)}
+        # 재시작 도중 중단된 노드를 이전 실행의 성공 기록으로 건너뛰지 않게 먼저 무효화한다.
+        self.save_progress(fingerprint, completed)
+        for name in sorted(completed):
+            print(f"[SKIP] {name}: 같은 노드 입력으로 이미 설정·재시작 완료(--resume)", flush=True)
+
+        workers = self.cfg["nodes"]["workers"]
+        redo_control = self.node_name not in completed
+        squid = self.cfg["network"]["squidIP"]
+        setup_workers = [(name, ip) for name, ip in workers if name not in completed or (redo_control and ip == squid)]
+        self.prepare_workers(setup_workers)
+        if redo_control:
+            self.prepare_egress()
         for name, address in workers:
+            if name in completed:
+                continue
             print(f"[INFO] worker 순차 설정·재시작: {name}", flush=True)
             self.restart_node(name, lambda: self.configure_worker(name, address),
                               lambda: self.ssh(address, "systemctl restart rke2-agent; systemctl is-active --quiet rke2-agent"))
+            completed.add(name)
+            self.save_progress(fingerprint, completed)
+        if not redo_control:
+            return
         print("[INFO] control-plane 설정·재시작", flush=True)
         self.restart_node(self.node_name, lambda: self.phase("node"),
                           lambda: self.run(["systemctl", "restart", "rke2-server"]))
         self.run(["systemctl", "restart", "docker"])
         self.run(["bash", "scripts/node/install-docker-proxy.sh", "--check"])
+        # Docker나 프록시 검사가 실패하면 control-plane의 후속 단계까지 다시 실행해야 한다.
+        completed.add(self.node_name)
+        self.save_progress(fingerprint, completed)
 
     def install(self):
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -419,7 +577,8 @@ class Installer:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise InstallError("다른 통합 설치가 실행 중임") from error
+                raise InstallError("다른 통합 설치가 실행 중임",
+                                   "ps -ef | grep sadp-install-all 로 기존 실행을 확인하고 종료 후 재실행하십시오(lock 파일 삭제 금지)") from error
             token_file = self.cfg["installer"]["pushTokenFile"]
             if token_file:
                 helper = Path(temp) / "askpass"
@@ -461,11 +620,19 @@ else:
                     if renewed and datetime.fromisoformat(renewed.replace("Z", "+00:00")) > self.restarted_at:
                         return
             time.sleep(5)
-        raise InstallError("RKE2 재시작 후 Node Ready timeout; 노드는 cordon 상태로 유지됨")
+        unit = "rke2-server" if name == self.node_name else "rke2-agent"
+        raise InstallError("RKE2 재시작 후 Node Ready timeout; 노드는 cordon 상태로 유지됨",
+                           (f"kubectl describe node {name}", f"해당 노드에서 sudo journalctl -u {unit} -n 200 확인",
+                            self.resume_command()))
 
     def restart_node(self, name, configure, restart):
         node = json.loads(self.kctl("get", "node", name, "-o", "json", capture=True).stdout)
         originally_cordoned = node.get("spec", {}).get("unschedulable", False)
+        if self.installer_cordoned(node):
+            originally_cordoned = False
+            print(f"[INFO] {name}: 이전 설치 실행이 남긴 cordon을 이어받음", flush=True)
+        if not originally_cordoned:
+            self.kctl("annotate", "node", name, INSTALL_CORDON_ANNOTATION + "=true", "--overwrite")
         self.kctl("drain", name, "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=10m")
         # 실패한 노드는 자동 uncordon하지 않는다. PDB와 unmanaged Pod도 강제로 우회하지 않는다.
         configure()
@@ -474,6 +641,7 @@ else:
         self.wait_node(name)
         if not originally_cordoned:
             self.kctl("uncordon", name)
+            self.kctl("annotate", "node", name, INSTALL_CORDON_ANNOTATION + "-")
 
     def finish_tls(self):
         for _ in range(3):
@@ -485,16 +653,18 @@ else:
             names = [tls["wildcardSecret"], *[s["wildcardTlsSecret"] for s in self.cfg["systems"]]]
             for base_name in names:
                 name = base_name + suffix
-                self.kctl("wait", "certificate", name, "-n", self.cfg["layout"]["gatewayNamespace"],
-                           "--for=condition=Ready", "--timeout=15m")
+                result = self.kctl("wait", "certificate", name, "-n", self.cfg["layout"]["gatewayNamespace"],
+                                   "--for=condition=Ready", "--timeout=15m", capture=True, check=False)
+                if result.returncode:
+                    raise InstallError("Certificate Ready 대기 실패", CERTIFICATE_NEXT)
                 cert = json.loads(self.kctl("get", "certificate", name, "-n", self.cfg["layout"]["gatewayNamespace"],
                                            "-o", "json", capture=True).stdout)
                 if cert["spec"]["issuerRef"]["name"] != tls["clusterIssuerName"] + suffix:
-                    raise InstallError("Certificate issuer가 현재 TLS 단계와 다름")
+                    raise InstallError("Certificate issuer가 현재 TLS 단계와 다름", CERTIFICATE_NEXT)
                 if not any(c.get("type") == "Ready" and c.get("status") == "True"
                            and c.get("observedGeneration") == cert["metadata"]["generation"]
                            for c in cert.get("status", {}).get("conditions", [])):
-                    raise InstallError("Certificate의 현재 generation Ready가 확인되지 않음")
+                    raise InstallError("Certificate의 현재 generation Ready가 확인되지 않음", CERTIFICATE_NEXT)
             changes = ({"ACME_STAGING_VERIFIED": "true", "TLS_ISSUER_MODE": "production"}
                        if suffix else {"EXISTING_GATEWAY_TLS_READY": "true"})
             atomic_env_update(self.env_file, changes)
@@ -508,13 +678,14 @@ def main():
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--node-name", default="")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="입력과 현재 상태가 일치하는 완료 노드는 건너뜁니다")
     parser.add_argument("--allow-dirty", action="store_true")
     args = parser.parse_args()
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        installer = Installer(args.env_file, args.node_name)
+        installer = Installer(args.env_file, args.node_name, resume=args.resume)
         installer.plan()
         if not args.apply:
             return 0
@@ -525,11 +696,18 @@ def main():
         installer.install()
         print("[OK] SADP 단일 명령 설치 완료", flush=True)
         return 0
-    except (InstallError, site.ConfigError, OSError, subprocess.TimeoutExpired) as error:
+    except (InstallError, site.ConfigError, OSError) as error:
         print(f"[FAIL] {error}", file=sys.stderr)
+        steps = getattr(error, "next_steps", ()) or (
+            f"sudo bash ./sadp --doctor --env-file {shlex.quote(str(args.env_file))}",)
+        for step in steps:
+            print(f"[NEXT] {step}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("[FAIL] 설치가 중단됨. SSH 작업과 cordon 상태를 확인한 뒤 재실행하세요.", file=sys.stderr)
+        print("[FAIL] 설치가 중단됨", file=sys.stderr)
+        print("[NEXT] kubectl get nodes 로 SchedulingDisabled 노드와 진행 중인 SSH 작업을 확인하십시오", file=sys.stderr)
+        print(f"[NEXT] sudo bash ./sadp --install --env-file {shlex.quote(str(args.env_file))} --phase all --apply --resume",
+              file=sys.stderr)
         return 130
 
 

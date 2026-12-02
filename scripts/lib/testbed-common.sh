@@ -19,6 +19,14 @@ kctl() { "${KUBECTL_BIN}" --kubeconfig "${KUBECONFIG_PATH}" "$@"; }
 hctl() { "${HELM_BIN}" --kubeconfig "${KUBECONFIG_PATH}" "$@"; }
 
 die() { printf '[FAIL] %s\n' "$*" >&2; exit 1; }
+# 실패 원인과 복구 방법을 같은 스트림에 남겨 로그에서도 다음 행동을 찾을 수 있게 한다.
+die_next() {
+  local message=$1 step
+  shift
+  printf '[FAIL] %s\n' "${message}" >&2
+  for step in "$@"; do printf '[NEXT] %s\n' "${step}" >&2; done
+  exit 1
+}
 note() { printf '[INFO] %s\n' "$*"; }
 ok() { printf '[OK]   %s\n' "$*"; }
 
@@ -27,7 +35,7 @@ require_command() {
 }
 
 require_root() {
-  [[ $(id -u) -eq 0 ]] || die "클러스터 bootstrap은 root로 실행해야 함"
+  [[ $(id -u) -eq 0 ]] || die_next "root 권한이 필요함: $(basename "$0")" "sudo로 같은 명령을 다시 실행하라"
 }
 
 ensure_state_dirs() {

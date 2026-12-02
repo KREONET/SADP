@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ sadp_test_fixture.reexec_in_fixture(__file__)
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PASSED = 0
 FAILED = 0
+SKIPPED = 0
 
 VALID = """\
 SITE_NAME=production
@@ -117,8 +119,7 @@ PROVIDED_PRIVATE_KEY_PATH=wildcard/privkey.pem
 """
 
 
-def run_env(text: str, *, write: bool = False) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
-    workspace = pathlib.Path(tempfile.mkdtemp(prefix="configure-site-test-"))
+def prepare_workspace(workspace: pathlib.Path, text: str, *, write: bool) -> pathlib.Path:
     if write:
         shutil.copytree(
             ROOT,
@@ -154,6 +155,12 @@ def run_env(text: str, *, write: bool = False) -> tuple[subprocess.CompletedProc
 
     env_file = workspace / "site.env"
     env_file.write_text(text, encoding="utf-8")
+    return env_file
+
+
+def run_env(text: str, *, write: bool = False) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
+    workspace = pathlib.Path(tempfile.mkdtemp(prefix="configure-site-test-"))
+    env_file = prepare_workspace(workspace, text, write=write)
     command = [sys.executable, "scripts/site/configure-site.py", "--env-file", str(env_file)]
     command.append("--write" if write else "--check")
     result = subprocess.run(command, cwd=workspace, capture_output=True, text=True, check=False)
@@ -167,7 +174,11 @@ def mutate(text: str, old: str, new: str) -> str:
 
 
 def case(label: str, text: str, expect_success: bool, verify=None, *, write: bool = False) -> None:
-    global PASSED, FAILED
+    global PASSED, FAILED, SKIPPED
+    if write and expect_success and shutil.which("helm") is None:
+        SKIPPED += 1
+        print(f"[SKIP] helm 없음: {label}")
+        return
     result, workspace = run_env(text, write=write)
     detail = ""
     try:
@@ -1513,5 +1524,30 @@ case(
 )
 case("SC-73 IDP_RELAY_ENABLED 잘못된 boolean 거부", VALID + "IDP_RELAY_ENABLED=yes\n", False)
 
-print(f"통과 {PASSED} / 실패 {FAILED}")
+def write_without_helm() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        workspace = pathlib.Path(tmp)
+        env_file = prepare_workspace(workspace, VALID, write=True)
+        empty_path = workspace / "empty-bin"
+        empty_path.mkdir()
+
+        # 롤백도 파일을 다시 쓰므로 내용만 비교하면 뒤늦은 실패를 놓친다.
+        def file_mtimes():
+            return {path: path.lstat().st_mtime_ns for path in workspace.rglob("*") if path.is_file()}
+
+        before = file_mtimes()
+        result = subprocess.run(
+            [sys.executable, "scripts/site/configure-site.py", "--env-file", str(env_file), "--write"],
+            cwd=workspace, env={**os.environ, "PATH": str(empty_path)}, capture_output=True, text=True,
+        )
+        assert file_mtimes() == before, "helm 검사 전에 파일이 변경됨"
+        version = yaml.safe_load((workspace / "versions.lock.yaml").read_text())["delivery"]["helm"]
+        assert result.returncode == 1 and "[FAIL] site configuration: --write는 helm이 필요함" in result.stderr
+        assert f"[NEXT] helm {version} 설치" in result.stderr
+    return ""
+
+
+direct_case("SC-74 helm이 없으면 --write는 파일을 건드리기 전에 설치 방법을 안내", write_without_helm)
+
+print(f"통과 {PASSED} / 실패 {FAILED} / 건너뜀 {SKIPPED}")
 raise SystemExit(FAILED != 0)

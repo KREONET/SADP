@@ -1118,7 +1118,10 @@ func (f *forgejoClient) advance(ctx context.Context, request deploymentRequest) 
 		f.failRequest(request, "승인된 Pull Request 병합에 실패했습니다. 플랫폼 관리자가 관리자 대시보드와 Forgejo 상태를 확인해야 합니다.", err)
 		return
 	}
-	request.PullRequest.State = "merged"
+	// 승인 응답이 같은 PR을 읽는 동안 병합 전 snapshot의 상태를 보존한다.
+	merged := *request.PullRequest
+	merged.State = "merged"
+	request.PullRequest = &merged
 	request.State = stateMerged
 	request.GitCommitted = true
 	request.FailedFromState = ""
@@ -1272,7 +1275,9 @@ func (f *forgejoClient) deleteApp(ctx context.Context, request deploymentRequest
 			f.failRequest(request, "GitOps 삭제 요청 자동 승인에 실패했습니다.", err)
 			return
 		}
-		request.PullRequest.State = "merged"
+		merged := *pullRequest
+		merged.State = "merged"
+		request.PullRequest = &merged
 		f.saveRequest(request)
 	}
 

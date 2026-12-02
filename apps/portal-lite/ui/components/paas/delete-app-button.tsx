@@ -82,7 +82,12 @@ export function DeleteAppButton({
         </AlertDialogTrigger>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{labels.title}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {labels.title}
+              <span className="block break-all font-mono text-sm font-semibold text-foreground">
+                {appName}
+              </span>
+            </AlertDialogTitle>
             <AlertDialogDescription>
               {labels.description}
             </AlertDialogDescription>

@@ -95,6 +95,7 @@ Secret 값은 body hash에서 제외(D:195–198)되므로 문서의 “다른 �
 `forgejo.go:566–581`의 run은 process를 동기 호출한다. queueMu는 enqueue/marker만 보호하고
 외부 작업 전체를 감싸지 않는다(519–563). 소스 watcher의 생성은 appMu를 잡지만,
 삭제 워커는 appMu를 잡지 않는다.
+주기 재큐는 같은 큐의 `queued` 표시로 대기·처리 중인 요청을 건너뛰며 `rerun`을 남기지 않는다.
 
 삭제 순서는 `beginDelete`의 durable DeletionRequested 설정(S:888–890) → enqueue(D:671)
 → 마지막 앱 판정(`pipeline.go:1241`) → group cleanup 결정 저장(1248–1255)
@@ -193,7 +194,9 @@ HTTP로 A/B를 생성한 재현에서 B의 failed/deleted는 store fixture로 �
 A의 승인 및 merge는 실제 구현+fake Forgejo로 확인했다. 클러스터 리소스 부활 E2E는 미확인.
 이전 작업 무효화/최신 세대 검증 정책이 필요한 코드 결함이다. mutex 추가만으로 닫히지 않는다.
 
-**B2 — 잠금을 빠져나온 shallow-copy 포인터의 데이터 경쟁.**
+**B2 — 배포·삭제 PR 병합과 응답 직렬화 간 데이터 경쟁 (수정 완료).**
+
+배포 및 삭제 워커는 병합 후 `pullRequestRef`를 복사해 새 상태를 기록한다. `TestMergePreservesEarlierPullRequestSnapshot`은 두 경로 모두 병합 전 조회가 `open`을 유지하고 새 조회에서 `merged`를 반환하는지 확인한다. 아래는 수정 전 재현 순서다.
 
 1. A 승인 요청이 store CAS 결과를 받아 enqueue 후 응답 JSON을 인코딩(`approval.go:504–554`).
 2. 워커 B가 같은 요청을 읽어 merge 후 `request.PullRequest.State`를 수정(`pipeline.go:1121`).
@@ -249,5 +252,6 @@ appMu는 A/B의 접수를 직렬화하지만 비동기 rollback까지 묶지 않
   새 replica/rollout 가드 4건과 기존 Portal OFF 검증 포함. ci-guard 및 diff 검사 통과.
 - 첫 전체 실행의 문서 링크 검사는 감사 문서 작성 중 링크 대상이 아직 없어 실패했으나,
   문서 완성 후 문서 검사와 전체 suite 재실행 모두 통과했다.
-- `go test -race -run TestManualApprovalPersistsEvidenceBeforeMerge -count=10 ./...`는
-  B2 때문에 실패한다. 일반 테스트 통과를 동시성 안전의 증거로 대체하지 않는다.
+- B2 수정 전에는 `TestManualApprovalPersistsEvidenceBeforeMerge`에서 경쟁 검사가 실패했다.
+  수정 후 이 시험과 `TestMergePreservesEarlierPullRequestSnapshot`을 `-race -count=20`으로 검증했고,
+  백엔드 전체 `go test -race -count=1 ./...`도 통과했다.

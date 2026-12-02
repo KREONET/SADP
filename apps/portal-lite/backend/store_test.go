@@ -379,6 +379,9 @@ func TestStoreResumesFailedDeletionCleanup(t *testing.T) {
 	if len(resumable) != 1 || resumable[0].ID != request.ID {
 		t.Fatalf("failed deletion이 재시작 복구 대상이 아님: %+v", resumable)
 	}
+	if got := requestStore.inFlight(); len(got) != 0 {
+		t.Fatalf("삭제 실패를 주기 재큐 대상으로 선택함: %v", got)
+	}
 }
 
 func TestStoreHostClaimReleasesOnlyAfterDeleted(t *testing.T) {

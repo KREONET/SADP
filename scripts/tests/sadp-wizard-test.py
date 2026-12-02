@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import os
 import pathlib
@@ -98,6 +99,7 @@ args = argparse.Namespace(
     node_name="worker-1",
     allow_dirty=False,
     skip_idp_verify=False,
+    resume=False,
     apply=True,
 )
 command = wizard.installer_command(args, pathlib.Path("/etc/sadp/site.env"))
@@ -111,6 +113,17 @@ check(
     "SW-03b 폐쇄망 IdP 대조 생략도 설치기로 그대로 전달",
     "--skip-idp-verify" in wizard.installer_command(args, pathlib.Path("/etc/sadp/site.env")),
 )
+with patch.object(sys, "argv", [str(SCRIPT), "--phase", "all", "--resume"]):
+    resume_args = wizard.parse_args()
+resume_command = wizard.installer_command(resume_args, pathlib.Path("/etc/sadp/site.env"))
+check("SW-03c all 설치 이어하기는 설치기로 전달하고 답변 초안 복원과 별개로 선택",
+      resume_command[-3:] == ["--phase", "all", "--resume"] and not resume_args.resume_draft)
+for phase in ("none", "render", "node", "cluster"):
+    result = subprocess.run([sys.executable, str(SCRIPT), "--phase", phase, "--resume"],
+                            input="", capture_output=True, text=True)
+    check(f"SW-03d {phase} phase의 --resume은 질문 전에 거부하고 all 명령 안내",
+          result.returncode == 2 and "[FAIL]" in result.stderr and "[NEXT]" in result.stderr
+          and "--phase all --resume" in result.stderr and "== 사이트 이름" not in result.stdout)
 
 with tempfile.TemporaryDirectory() as raw_directory:
     output = pathlib.Path(raw_directory) / "site.env"
@@ -200,18 +213,20 @@ with tempfile.TemporaryDirectory() as raw_directory:
           and output.stat().st_mode & 0o777 == 0o600)
     result = subprocess.run(command, cwd=ROOT, input=replies + "n\n", capture_output=True, text=True)
     check("SW-11 저장 취소는 기존 env를 보존하고 설치하지 않음",
-          result.returncode == 0 and output.read_text() == saved and "[PLAN]" not in result.stdout)
+          result.returncode == 0 and output.read_text() == saved and "[PLAN]" not in result.stdout
+          and wizard.draft_path(output).is_file() and str(wizard.draft_path(output)) in result.stdout)
     result = subprocess.run(command, cwd=ROOT, input="", capture_output=True, text=True)
     check("SW-12 입력 중단은 traceback 없이 기존 env 보존",
           result.returncode == 1 and output.read_text() == saved
           and "Traceback" not in result.stderr and "[PLAN]" not in result.stdout)
     invalid = answers({"SADP_PORTAL_FORGEJO_TOKEN_FILE": "/etc/sadp/secrets/portal-token",
                        "CONTROL_PLANE_IP": "invalid"})
-    result = subprocess.run(command, cwd=ROOT, input=invalid + "y\n", capture_output=True, text=True)
+    result = subprocess.run(command, cwd=ROOT, input="\n" + invalid + "y\n", capture_output=True, text=True)
     check("SW-13 검증 실패는 기존 env를 보존하고 설치하지 않음",
-          result.returncode == 1 and output.read_text() == saved and "[PLAN]" not in result.stdout)
+          result.returncode == 1 and output.read_text() == saved and "[PLAN]" not in result.stdout
+          and "다른 답변은 유지합니다" in result.stdout)
     result = subprocess.run(command + ["--phase", "render", "--apply"], cwd=ROOT,
-                            input=replies + "y\n", capture_output=True, text=True)
+                            input="n\n" + replies + "y\n", capture_output=True, text=True)
     check("SW-13b apply와 phase를 전달하되 예제값 실제 적용은 기존 설치기가 차단",
           result.returncode == 1 and "예제 BASE_DOMAIN을 실제 설치에 사용할 수 없음" in result.stderr
           and "저장 후 render phase를 실제 적용" in result.stdout)
@@ -466,10 +481,12 @@ with tempfile.TemporaryDirectory() as raw_directory:
     result = subprocess.run(command, cwd=ROOT, input="y\nq\n", capture_output=True, text=True)
     check("SW-45 오류 수정 취소는 기존 파일·설치 상태 보존",
           result.returncode == 1 and output.read_text() == bad_content and "[PLAN]" not in result.stdout
-          and not list(output.parent.glob(".site.env.*")))
+          and not list(output.parent.glob(".site.env.*")) and not wizard.draft_path(output).exists())
     result = subprocess.run(command, cwd=ROOT, input="y\n", capture_output=True, text=True)
     check("SW-46 오류 수정 중 EOF도 기존 파일을 보존하고 traceback 없이 종료",
-          result.returncode == 1 and output.read_text() == bad_content and "Traceback" not in result.stderr)
+          result.returncode == 1 and output.read_text() == bad_content and "Traceback" not in result.stderr
+          and "입력 종료(EOF)" in result.stderr and "[NEXT] 같은 --repair" in result.stderr
+          and not wizard.draft_path(output).exists())
     multiple_errors = wizard.replace_values(bad_content, {"CLUSTER_DNS_IP": "invalid"})
     output.write_text(multiple_errors)
     result = subprocess.run(command, cwd=ROOT, input="y\n\n10.20.30.0/24\n\n10.53.0.10\n",
@@ -618,6 +635,235 @@ with tempfile.TemporaryDirectory() as raw_directory:
           result.returncode == 0 and "Portal OIDC client ID [" not in result.stdout
           and "공통 Secret 1개" in result.stdout and "/api/auth/callback/oidc" in result.stdout
           and wizard.parse_values(output.read_text())["OIDC_SHARED_CLIENT_ID"] == "Authentik.Shared_123")
+
+with tempfile.TemporaryDirectory() as raw_directory:
+    directory = pathlib.Path(raw_directory)
+    blocked = directory / "readonly"
+    blocked.mkdir(mode=0o500)
+    # root는 일반 디렉터리의 mode를 우회하므로 이때는 디렉터리를 만들 수 없는 일반 파일 아래를 쓴다.
+    if os.access(blocked, os.W_OK):
+        blocked = directory / "regular-file"
+        blocked.touch()
+    output = blocked / "missing" / "site.env"
+    command = [sys.executable, str(SCRIPT), "--advanced", "--no-detect", "--output", str(output)]
+    result = subprocess.run(command + ["--yes"], input="", capture_output=True, text=True)
+    listing = subprocess.run(command + ["--show-questions"], capture_output=True, text=True)
+    check("SW-30b 쓰기 불가 경로는 질문 전에 거부하고 목록만 조회할 수 있음",
+          result.returncode == 1 and "[FAIL] site.env 출력 경로에 쓸 수 없음" in result.stderr
+          and "[NEXT] sudo bash ./sadp --install --interactive" in result.stderr
+          and "bash ./sadp --install-wizard --output" in result.stderr and "== 사이트 이름" not in result.stdout
+          and not output.parent.exists() and listing.returncode == 0 and "SITE_NAME" in listing.stdout)
+
+with tempfile.TemporaryDirectory() as raw_directory:
+    output = pathlib.Path(raw_directory) / "new" / "site.env"
+    draft = output.with_name("site.env.draft")
+    command = [sys.executable, str(SCRIPT), "--advanced", "--output", str(output)]
+    result = subprocess.run(command, input="draft-site\n", capture_output=True, text=True)
+    draft_text = draft.read_text() if draft.is_file() else ""
+    check("SW-31b 섹션 중간 EOF는 현재 답변만 0600 초안에 보존하고 이어하기 안내",
+          result.returncode == 1 and not output.exists() and "SITE_NAME=draft-site\n" in draft_text
+          and draft_text.startswith(wizard.DRAFT_HEADER + "\n") and draft.stat().st_mode & 0o777 == 0o600
+          and "[FAIL] 질문형 설치 중단: 입력 종료(EOF)" in result.stderr
+          and f"[NEXT] 답변 초안 저장: {draft}" in result.stderr)
+    waiting = subprocess.run(command, input="", capture_output=True, text=True)
+    check("SW-31c 이어하기 확인에서 EOF가 오면 UTC 시각을 보여 주고 기존 초안 보존",
+          waiting.returncode == 1 and "UTC). 이어서 진행할까요? [Y/n]" in waiting.stdout
+          and draft.is_file() and draft.read_text() == draft_text and str(draft) in waiting.stderr)
+    defaults = "\n" * len(answers({}).splitlines())
+    result = subprocess.run(command + ["--resume-draft"], input=defaults + "y\n", capture_output=True, text=True)
+    saved = output.read_text() if output.is_file() else ""
+    check("SW-32b resume-draft는 확인 없이 초안 답변을 기본값으로 표시하고 검증 성공 후 삭제",
+          result.returncode == 0 and "이어서 진행할까요?" not in result.stdout
+          and "사이트 이름 [draft-site]" in result.stdout and "SITE_NAME=draft-site\n" in saved
+          and wizard.DRAFT_HEADER not in saved and not draft.exists())
+    portal_path = "/etc/sadp/secrets/forgejo-portal-token"
+    disabled = dict(values, SADP_DEPLOY_APPS="false")
+    wizard.apply_defaults(disabled)
+    wizard.clear_inactive(disabled)
+    check("SW-35b 기본 앱 배포 시 Portal token 경로를 Enter로 수락하고 배포 해제 시 비움",
+          f"Portal 봇 Forgejo token 파일 경로 [{portal_path}]" in result.stdout
+          and f"SADP_PORTAL_FORGEJO_TOKEN_FILE={portal_path}\n" in saved
+          and disabled["SADP_PORTAL_FORGEJO_TOKEN_FILE"] == "")
+
+with tempfile.TemporaryDirectory() as raw_directory:
+    output = pathlib.Path(raw_directory) / "site.env"
+    draft = wizard.draft_path(output)
+    checkpoints = []
+
+    def interrupt_git_section(prompt):
+        if prompt.startswith("사이트 이름"):
+            return "checkpoint-site"
+        if prompt.startswith("Forgejo SADP 저장소"):
+            checkpoints.append(wizard.parse_values(draft.read_text()) if draft.is_file() else {})
+            return "https://forgejo.example.invalid/example/updated.git"
+        if prompt.startswith("배포할 Git branch"):
+            raise KeyboardInterrupt
+        return ""
+
+    with patch.object(sys, "argv", [str(SCRIPT), "--advanced", "--output", str(output)]), \
+         patch("builtins.input", side_effect=interrupt_git_section), redirect_stdout(io.StringIO()), \
+         redirect_stderr(io.StringIO()) as errors:
+        rc = wizard.main()
+    check("SW-31d 다음 섹션 진입 전에 첫 섹션을 저장하고 Ctrl+C 직전 답변도 복구",
+          rc == 1 and len(checkpoints) == 1 and checkpoints[0].get("SITE_NAME") == "checkpoint-site"
+          and wizard.parse_values(draft.read_text())["FORGEJO_REPO_URL"].endswith("/updated.git")
+          and "[FAIL] 질문형 설치 중단: 사용자 중단(Ctrl+C)" in errors.getvalue()
+          and str(draft) in errors.getvalue() and not output.exists())
+    before = draft.read_text()
+    with patch.object(sys, "argv", [str(SCRIPT), "--advanced", "--output", str(output), "--yes"]), \
+         patch("builtins.input", side_effect=RuntimeError("입력이 중단됨")), \
+         patch.object(wizard.os, "replace", side_effect=PermissionError("쓰기 거부")), \
+         redirect_stdout(io.StringIO()) as screen, redirect_stderr(io.StringIO()) as errors:
+        rc = wizard.main()
+    check("SW-31e yes로 이어가다가 초안 저장이 실패하면 경고하고 이전 초안 보존",
+          rc == 1 and "이어서 진행할까요?" not in screen.getvalue() and "== 사이트 이름" in screen.getvalue()
+          and "[WARN] 답변 초안 저장 실패" in errors.getvalue() and "[NEXT] 답변 초안 저장:" not in errors.getvalue()
+          and draft.read_text() == before and not list(draft.parent.glob(".site.env.*")))
+
+with tempfile.TemporaryDirectory() as raw_directory:
+    directory = pathlib.Path(raw_directory)
+    output = directory / "site.env"
+    draft = wizard.draft_path(output)
+    token_file = directory / "token"
+    token_file.write_text("fixture-only-secret-body")
+    custom_template = directory / "template"
+    custom_template.write_text(wizard.replace_values(template, {
+        "SADP_ARGO_REPO_TOKEN_FILE": str(token_file), "SADP_GIT_PUSH_TOKEN_FILE": "pasted-token-body",
+    }) + "UNKNOWN_TOKEN=unknown-token-body\n# private-comment-body\n")
+    command = [sys.executable, str(SCRIPT), "--advanced", "--template", str(custom_template), "--output", str(output)]
+    result = subprocess.run(command, input="draft-site\n", capture_output=True, text=True)
+    draft_text = draft.read_text() if draft.is_file() else ""
+    stored = wizard.parse_values(draft_text)
+    check("SW-33b 초안에는 알려진 non-secret key와 Secret 파일 경로만 기록",
+          result.returncode == 1 and stored.get("SADP_ARGO_REPO_TOKEN_FILE") == str(token_file)
+          and set(stored) <= set(values) | {"SADP_PORTAL_FORGEJO_TOKEN_FILE"}
+          and all(word not in draft_text for word in
+                  (token_file.read_text(), "pasted-token-body", "unknown-token-body", "private-comment-body")))
+    draft.unlink(missing_ok=True)
+    draft.symlink_to(token_file)
+    result = subprocess.run(command + ["--resume-draft"], input="", capture_output=True, text=True)
+    check("SW-33c symlink 초안은 사용하거나 덮어쓰지 않음",
+          result.returncode == 1 and "== 사이트 이름" not in result.stdout and "[NEXT]" in result.stderr
+          and draft.is_symlink() and token_file.read_text() == "fixture-only-secret-body")
+
+with tempfile.TemporaryDirectory(dir=ROOT) as inside, tempfile.TemporaryDirectory() as outside:
+    link = pathlib.Path(outside) / "linked-directory"
+    link.symlink_to(inside, target_is_directory=True)
+    output = link / "site.env"
+    result = subprocess.run([sys.executable, str(SCRIPT), "--advanced", "--output", str(output)],
+                            input="repo-site\n", capture_output=True, text=True)
+    check("SW-34b 저장소 안을 가리키는 출력은 경고하고 초안 미생성",
+          result.returncode == 1 and "[WARN] 저장소 내부 출력" in result.stderr
+          and "[NEXT] 답변 초안 저장:" not in result.stderr and not list(pathlib.Path(inside).iterdir()))
+
+def run_wizard(output: pathlib.Path, *options: str, replies: str = "") -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(SCRIPT), "--output", str(output), "--advanced", *options],
+                          cwd=ROOT, input=replies, capture_output=True, text=True)
+
+
+accept_defaults = "\n" * len(answers({}).splitlines())
+production_tls = {"ACME_STAGING_VERIFIED": "true", "TLS_ISSUER_MODE": "production",
+                  "EXISTING_GATEWAY_TLS_READY": "true"}
+
+with tempfile.TemporaryDirectory() as raw_directory:
+    output = pathlib.Path(raw_directory) / "site.env"
+    draft = wizard.draft_path(output)
+    output.write_text(template)
+    wizard.save_draft(output, {"BASE_DOMAIN": "draft.example.invalid"})
+    original_env, original_draft = output.read_bytes(), draft.read_bytes()
+    result = run_wizard(output, "--repair", "--resume-draft")
+    check("SW-R1 repair와 resume-draft 동시 사용은 질문 전에 사용 오류로 거부",
+          result.returncode == 2 and "[FAIL] --repair" in result.stderr and "[NEXT]" in result.stderr
+          and not result.stdout and output.read_bytes() == original_env and draft.read_bytes() == original_draft)
+    with patch.object(sys, "argv", [str(SCRIPT), "--output", str(output), "--repair", "--yes"]), \
+         patch.object(wizard, "read_draft") as read_draft, redirect_stdout(io.StringIO()) as screen:
+        rc = wizard.main()
+    check("SW-R2 repair --yes는 기존 env만 검증하고 다른 답변 초안 보존",
+          rc == 0 and not read_draft.called and wizard.parse_values(output.read_text())["BASE_DOMAIN"] == values["BASE_DOMAIN"]
+          and f"[INFO] 답변 초안은 사용하지 않음(--repair): {draft}" in screen.getvalue()
+          and draft.read_bytes() == original_draft)
+    output.write_text(wizard.replace_values(template, {"CLUSTER_DNS_IP": "invalid"}))
+    original_env = output.read_bytes()
+    result = run_wizard(output, "--repair", replies="y\nq\n")
+    check("SW-R3 검증 실패 뒤 수리 취소는 입력 파일과 이전 초안을 보존하고 재실행 안내",
+          result.returncode == 1 and "[NEXT] 같은 --repair 명령을 다시 실행하십시오" in result.stderr
+          and output.read_bytes() == original_env and draft.read_bytes() == original_draft)
+
+with tempfile.TemporaryDirectory() as raw_directory:
+    output = pathlib.Path(raw_directory) / "site.env"
+    draft = wizard.draft_path(output)
+    # 줄 끝까지 원본 바이트에 포함되어야 다른 도구로 바꾼 site.env도 정확히 구분한다.
+    output.write_bytes(template.replace("\n", "\r\n").encode("utf-8"))
+    base = hashlib.sha256(output.read_bytes()).hexdigest()
+    run_wizard(output, replies="draft-site\n")
+    original_draft = draft.read_bytes()
+    output.write_text(wizard.replace_values(template, production_tls))
+    current_env = output.read_bytes()
+    result = run_wizard(output, "--resume-draft", "--yes")
+    check("SW-R4 초안 작성 뒤 TLS를 전진시키면 명시적 이어하기는 질문 전에 거부",
+          original_draft.decode().splitlines()[:2] == [wizard.DRAFT_HEADER, f"# sadp-draft-base-sha256={base}"]
+          and result.returncode == 2 and not result.stdout and "UTC)" in result.stderr
+          and "[FAIL] 답변 초안 이후 site.env가 바뀌었습니다" in result.stderr
+          and f"rm {draft}" in result.stderr and result.stderr.count("[NEXT]") == 2
+          and output.read_bytes() == current_env and draft.read_bytes() == original_draft)
+    for choice in ("", "y"):
+        with patch("builtins.input", return_value=choice) as prompt:
+            previous = wizard.read_draft(output, resume=False, yes=False)
+        applied = previous is not None and previous.get("SITE_NAME") == "draft-site"
+        check(f"SW-R4 대화형 stale 초안 {'명시적 수락' if choice else 'Enter 기본 거절'}",
+              "그래도 초안 답변을 적용할까요? [y/N]" in prompt.call_args.args[0]
+              and (applied if choice else previous is None))
+    result = run_wizard(output, "--yes", replies=accept_defaults)
+    saved = wizard.parse_values(output.read_text())
+    check("SW-R5 stale 초안은 --yes에서 경고하고 현재 사이트 값 유지",
+          result.returncode == 0 and "[WARN] site.env가 초안보다 새로워" in result.stderr
+          and saved["SITE_NAME"] == values["SITE_NAME"] and all(saved[key] == val for key, val in production_tls.items()))
+
+    old_tls = {key: values[key] for key in production_tls}
+    wizard.save_draft(output, {**old_tls, "SITE_NAME": "resumed-site"})
+    result = run_wizard(output, "--yes", replies=accept_defaults)
+    saved = wizard.parse_values(output.read_text())
+    check("SW-R6 기준선 일치 시 일반 답변만 복원하고 TLS 진행 3종은 현재 env 값 유지",
+          result.returncode == 0 and saved["SITE_NAME"] == "resumed-site"
+          and all(saved[key] == val for key, val in production_tls.items()))
+    draft.write_text(wizard.DRAFT_HEADER + "\nSITE_NAME=legacy-site\n")
+    result = run_wizard(output, "--yes", replies=accept_defaults)
+    check("SW-R7 기준선 없는 Batch 1 초안도 --yes에서 경고하고 건너뜀",
+          result.returncode == 0 and "[WARN] site.env가 초안보다 새로워" in result.stderr
+          and wizard.parse_values(output.read_text())["SITE_NAME"] == "resumed-site")
+
+with tempfile.TemporaryDirectory() as raw_directory:
+    output = pathlib.Path(raw_directory) / "site.env"
+    token_path = "/etc/sadp/secrets/site-argo-token"
+    output.write_text(wizard.replace_values(template, {"SADP_ARGO_REPO_TOKEN_FILE": token_path,
+                          "OIDC_END_SESSION_ENDPOINT": "https://idp.example.invalid/logout"}))
+    pasted = "pasted-token-body"
+    replies = answers({"SADP_ARGO_REPO_TOKEN_FILE": pasted, "OIDC_END_SESSION_ENDPOINT": ""})
+    prefix, token_answer, _ = replies.partition(pasted + "\n")
+    interrupted = run_wizard(output, replies=prefix + token_answer)
+    draft_text = wizard.draft_path(output).read_text()
+    stored = wizard.parse_values(draft_text)
+    result = run_wizard(output, "--resume-draft", "--yes", replies=accept_defaults)
+    saved = wizard.parse_values(output.read_text())
+    check("SW-R8 경로에 붙여넣은 본문은 키째 빼서 기존 경로를 보존하고 명시적 빈 값은 복원",
+          interrupted.returncode == 1 and token_answer and "SADP_ARGO_REPO_TOKEN_FILE" not in stored
+          and pasted not in draft_text and stored.get("OIDC_END_SESSION_ENDPOINT") == ""
+          and result.returncode == 0 and saved["SADP_ARGO_REPO_TOKEN_FILE"] == token_path
+          and saved["OIDC_END_SESSION_ENDPOINT"] == "")
+
+with tempfile.TemporaryDirectory() as raw_directory:
+    output = pathlib.Path(raw_directory) / "site.env"
+    wizard.save_draft(output, production_tls)
+    header = wizard.draft_path(output).read_text().splitlines()[:2]
+    result = run_wizard(output, "--resume-draft", "--yes", replies=accept_defaults)
+    saved = wizard.parse_values(output.read_text()) if output.exists() else {}
+    check("SW-R9 첫 설치는 none 기준선 초안의 TLS 진행 3종 복원",
+          header == [wizard.DRAFT_HEADER, "# sadp-draft-base-sha256=none"] and result.returncode == 0
+          and all(saved.get(key) == val for key, val in production_tls.items()))
+    result = run_wizard(output, "--apply")
+    check("SW-R10 --apply만 지정하면 질문 전에 사용 오류와 phase 명령 안내",
+          result.returncode == 2 and not result.stdout and "[FAIL]" in result.stderr
+          and "[NEXT] --phase all|render|node|cluster" in result.stderr and "--phase all --apply" in result.stderr)
 
 print(f"통과 {passed} / 실패 {failed}")
 raise SystemExit(1 if failed else 0)

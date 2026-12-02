@@ -15,6 +15,7 @@ import ipaddress
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from urllib.parse import urlsplit
@@ -227,6 +228,10 @@ KNOWN_KEYS = {
 
 class ConfigError(ValueError):
     """A site.env value is missing, unsafe or internally inconsistent."""
+
+    def __init__(self, message: str, *, next_steps: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.next_steps = next_steps
 
 
 def parse_env(path: pathlib.Path) -> dict[str, str]:
@@ -2620,12 +2625,26 @@ def main() -> int:
             raise ConfigError(
                 "worktree is dirty; preserve/review changes first or explicitly pass --allow-dirty"
             )
+        if shutil.which("helm") is None:
+            try:
+                lock = yaml.safe_load((ROOT / "versions.lock.yaml").read_text(encoding="utf-8"))
+                version = lock["delivery"]["helm"]
+            except (OSError, UnicodeError, yaml.YAMLError, KeyError, TypeError):
+                version = None
+            tool = f"helm {version}" if version else "helm"
+            raise ConfigError(
+                "--write는 helm이 필요함(scripts/tests/render-test.sh)",
+                next_steps=(f"{tool} 설치: versions.lock.yaml delivery.helm, checksum 확인 절차는 .github/workflows/sadp-test.yml",),
+            )
         write_transaction(updates, cfg)
         print("[OK] site configuration written and renderer/CI guard validation passed")
         print("[INFO] no kubectl apply, Helm upgrade, service restart or external API call was run")
         return 0
     except (ConfigError, KeyError, TypeError, yaml.YAMLError, OSError) as error:
         print(f"[FAIL] site configuration: {error}", file=sys.stderr)
+        if isinstance(error, ConfigError):
+            for step in error.next_steps:
+                print(f"[NEXT] {step}", file=sys.stderr)
         return 1
 
 

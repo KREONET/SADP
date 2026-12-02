@@ -7,6 +7,8 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -93,6 +95,12 @@ func TestImportRepositoryReadsComposeFromDefaultBranchCommit(t *testing.T) {
 }
 
 func TestImportHelmChartRendersWithBoundedHelmProcess(t *testing.T) {
+	if _, err := exec.LookPath(configured("PORTAL_HELM_BIN", "helm")); err != nil {
+		if os.Getenv("SADP_REQUIRE_PORTAL_CHECKS") == "1" {
+			t.Fatalf("helm이 필요함(SADP_REQUIRE_PORTAL_CHECKS=1): %v", err)
+		}
+		t.Skip("[SKIP] helm 없음: Helm import 실제 렌더 시험 생략")
+	}
 	revision := strings.Repeat("b", 40)
 	files := map[string]string{
 		"Chart.yaml": "apiVersion: v2\nname: multi-app\nversion: 0.1.0\n",

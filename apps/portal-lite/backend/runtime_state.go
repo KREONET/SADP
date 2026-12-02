@@ -253,19 +253,18 @@ func (api *apiServer) handleUpdateRuntimeState(w http.ResponseWriter, r *http.Re
 	}
 	if enqueue {
 		if err := api.forgejo.enqueue(request.ID); err != nil {
+			const detail = "실행 상태 처리 대기열이 가득 찼습니다. 같은 상태로 다시 요청하세요."
 			replacement := request
 			replacement.FailedFromState = request.State
 			replacement.State = stateFailed
-			replacement.Message = "실행 상태 처리 대기열이 가득 찼습니다. 같은 상태로 다시 요청하세요."
-			if updated, applied, updateErr := api.store.updateIfCurrent(request, replacement); updateErr == nil && applied {
+			replacement.Message = detail
+			if updated, _, updateErr := api.store.updateIfCurrent(request, replacement); updateErr == nil {
 				request = updated
-			} else {
-				request = replacement
 			}
 			w.Header().Set("Retry-After", "60")
 			writeProblem(w, http.StatusServiceUnavailable,
 				"urn:sadp:portal:problem:queue-full", "처리 대기열 포화",
-				request.Message, nil)
+				detail, nil)
 			return
 		}
 	}

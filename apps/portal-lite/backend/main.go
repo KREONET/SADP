@@ -27,6 +27,18 @@ func validateAPIListenAddress(addr string) error {
 	return nil
 }
 
+func resumeUnfinished(api *apiServer) (resumed, deferred int) {
+	for _, request := range api.store.resumable() {
+		queued, err := api.forgejo.enqueueIfIdle(request.ID)
+		if err != nil {
+			deferred++
+		} else if queued {
+			resumed++
+		}
+	}
+	return resumed, deferred
+}
+
 func run() error {
 	addr := configured("PORTAL_API_ADDR", "127.0.0.1:8081")
 	if err := validateAPIListenAddress(addr); err != nil {
@@ -97,7 +109,7 @@ func run() error {
 
 	var workers sync.WaitGroup
 	if api.forgejo != nil {
-		workers.Add(3)
+		workers.Add(4)
 		go func() {
 			defer workers.Done()
 			api.forgejo.run(ctx)
@@ -110,18 +122,13 @@ func run() error {
 			defer workers.Done()
 			api.forgejo.watchApprovals(ctx)
 		}()
+		go func() {
+			defer workers.Done()
+			api.forgejo.watchInFlight(ctx)
+		}()
 		logger.Printf("Forgejo source branch 자동 갱신 활성: poll=%ds", sourcePollIntervalSeconds)
-		// 재시작 전에 PR을 만들지 못한 요청을 다시 대기열에 올린다.
-		resumed := 0
-		for _, request := range api.store.resumable() {
-			if err := api.forgejo.enqueue(request.ID); err != nil {
-				logger.Printf("요청 %s 재개 실패: %v", request.ID, err)
-				break
-			}
-			resumed++
-		}
-		if resumed > 0 {
-			logger.Printf("미완료 요청 %d건을 재개합니다", resumed)
+		if resumed, deferred := resumeUnfinished(api); resumed+deferred > 0 {
+			logger.Printf("미완료 요청 %d건 재개, %d건은 대기열 포화로 주기 재큐가 이어받음", resumed, deferred)
 		}
 	}
 

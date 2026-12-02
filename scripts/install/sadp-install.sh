@@ -8,6 +8,7 @@ cd "${ROOT}"
 ENV_FILE=/etc/sadp/site.env
 PHASE=all
 APPLY=false
+RESUME=false
 ALLOW_DIRTY=false
 NODE_NAME=
 INTERACTIVE=false
@@ -31,10 +32,12 @@ phase:
   --node-name <name>  hostname -s 대신 WORKER_NODES/CONTROL_PLANE_HOSTNAME의 이름 사용
   --allow-dirty       render --apply에서 기존 worktree 변경을 검토했음을 명시
   --apply             실제 적용. all은 유지보수 중단을 포함해 자동 재시작함
+  --resume            all에서 입력이 같고 정상인 완료 노드는 재시작을 건너뜀
   --interactive       질문으로 --env-file을 생성한 뒤 같은 phase 실행
   --advanced          --interactive의 기본값 묶음·로컬 탐지 없이 상세 질문
   --no-detect         --interactive의 로컬 NIC·RKE2 클러스터 조회 생략
   --repair            --interactive에서 기존 env를 검증하고 오류 항목만 수정
+  --resume-draft      --interactive에서 site.env 기준선이 같은 답변 초안으로 질문을 이어감
   --skip-idp-verify   render/all 전 외부 IdP discovery 대조 생략(폐쇄망 전용, [WARN] 남김)
 
 안전한 기본 동작:
@@ -44,40 +47,65 @@ phase:
 EOF
 }
 
+die_next() {
+  local message=$1 step
+  shift
+  printf '[FAIL] %s\n' "${message}" >&2
+  for step in "$@"; do printf '[NEXT] %s\n' "${step}" >&2; done
+  exit 1
+}
+
+usage_error() {
+  printf '[FAIL] %s\n[NEXT] %s\n' "$1" "${2:-bash ./sadp --install --help}" >&2
+  exit 2
+}
+
 while (($#)); do
   case "$1" in
-    --env-file) ENV_FILE=${2:?--env-file 값 필요}; shift ;;
-    --phase) PHASE=${2:?--phase 값 필요}; shift ;;
-    --node-name) NODE_NAME=${2:?--node-name 값 필요}; shift ;;
+    --env-file|--phase|--node-name)
+      [[ -n ${2:-} ]] || usage_error "$1 값 필요"
+      ;;
+  esac
+  case "$1" in
+    --env-file) ENV_FILE=$2; shift ;;
+    --phase) PHASE=$2; shift ;;
+    --node-name) NODE_NAME=$2; shift ;;
     --allow-dirty) ALLOW_DIRTY=true ;;
     --apply) APPLY=true ;;
+    --resume) RESUME=true ;;
     --interactive) INTERACTIVE=true ;;
-    --advanced|--no-detect|--repair) WIZARD_OPTIONS+=("$1") ;;
+    --advanced|--no-detect|--repair|--resume-draft) WIZARD_OPTIONS+=("$1") ;;
     --skip-idp-verify) SKIP_IDP_VERIFY=true ;;
     -h|--help) usage; exit 0 ;;
-    *) printf '[FAIL] 알 수 없는 인자: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    *) usage_error "알 수 없는 인자: $1" ;;
   esac
   shift
 done
 
 case "${PHASE}" in
   render|node|cluster|all) ;;
-  *) printf '[FAIL] --phase는 render|node|cluster|all 중 하나여야 함\n' >&2; exit 2 ;;
+  *) usage_error "--phase는 render|node|cluster|all 중 하나여야 함" ;;
 esac
+if [[ ${RESUME} == true && ${PHASE} != all ]]; then
+  usage_error "--resume은 --phase all과 함께 사용하십시오" "통합 설치를 이어가려면 --phase all --resume으로 실행하라"
+fi
 if [[ ${INTERACTIVE} == false && ${#WIZARD_OPTIONS[@]} -gt 0 ]]; then
-  printf '[FAIL] --advanced/--no-detect/--repair는 --interactive와 함께 사용하십시오\n' >&2
-  exit 2
+  usage_error "${WIZARD_OPTIONS[*]} 옵션에는 --interactive가 필요함" "같은 명령에 --interactive를 추가하라"
 fi
 if [[ ${INTERACTIVE} == true ]]; then
   args=(--output "${ENV_FILE}" --phase "${PHASE}")
   args+=("${WIZARD_OPTIONS[@]}")
+  [[ ${RESUME} == false ]] || args+=(--resume)
   [[ ${APPLY} == false ]] || args+=(--apply)
   [[ -z ${NODE_NAME} ]] || args+=(--node-name "${NODE_NAME}")
   [[ ${ALLOW_DIRTY} == false ]] || args+=(--allow-dirty)
   [[ ${SKIP_IDP_VERIFY} == false ]] || args+=(--skip-idp-verify)
   exec python3 scripts/install/sadp-install-wizard.py "${args[@]}"
 fi
-[[ -r ${ENV_FILE} ]] || { printf '[FAIL] site.env를 읽을 수 없음: %s\n' "${ENV_FILE}" >&2; exit 1; }
+printf -v env_arg '%q' "${ENV_FILE}"
+[[ -e ${ENV_FILE} ]] || die_next "site.env 파일이 없음: ${ENV_FILE}" \
+  "sudo bash ./sadp --install --interactive --env-file ${env_arg} 로 생성하거나 --env-file로 기존 파일을 지정하라"
+[[ -r ${ENV_FILE} ]] || die_next "site.env를 읽을 수 없음: ${ENV_FILE}" "파일 권한을 확인하고 sudo로 같은 명령을 다시 실행하라"
 
 # render는 site.env 값을 계약·Portal values·Squid allowlist까지 퍼뜨린다. 형식 검사만 통과한
 # 잘못된 IdP endpoint가 퍼진 뒤 로그인 단계에서야 드러나지 않게, 렌더 전에 실제 discovery와
@@ -87,27 +115,27 @@ if [[ ${PHASE} == render || ${PHASE} == all ]]; then
   if [[ ${SKIP_IDP_VERIFY} == true ]]; then
     printf '[WARN] --skip-idp-verify: 외부 IdP discovery 대조를 생략함. endpoint 오류는 OIDC 단계에서야 드러난다. 가능한 곳에서 bash ./sadp --verify-idp --env-file <site.env>로 먼저 확인하라\n' >&2
   else
-    bash scripts/verify/verify-idp-discovery.sh --env-file "${ENV_FILE}" || {
-      printf '[FAIL] 외부 IdP discovery 대조 실패로 설치를 중단함(폐쇄망이면 --skip-idp-verify)\n' >&2
-      exit 1
-    }
+    bash scripts/verify/verify-idp-discovery.sh --env-file "${ENV_FILE}" \
+      || die_next "외부 IdP discovery 대조 실패로 설치를 중단함" \
+        "bash ./sadp --verify-idp --env-file ${env_arg} 로 확인하라. 폐쇄망에서만 --skip-idp-verify로 생략할 수 있다"
   fi
 fi
 if [[ ${PHASE} == all ]]; then
   args=(--env-file "${ENV_FILE}")
+  [[ ${RESUME} == false ]] || args+=(--resume)
   [[ ${APPLY} == false ]] || args+=(--apply)
   [[ -z ${NODE_NAME} ]] || args+=(--node-name "${NODE_NAME}")
   [[ ${ALLOW_DIRTY} == false ]] || args+=(--allow-dirty)
   exec python3 scripts/install/sadp-install-all.py "${args[@]}"
 fi
 if [[ ${APPLY} == true && $(id -u) -ne 0 && ${PHASE} != render ]]; then
-  printf '[FAIL] node/cluster 적용은 root로 실행해야 함\n' >&2
-  exit 1
+  retry=(sudo bash ./sadp --install --env-file "${ENV_FILE}" --phase "${PHASE}" --apply)
+  [[ -z ${NODE_NAME} ]] || retry+=(--node-name "${NODE_NAME}")
+  die_next "node/cluster 적용은 root로 실행해야 함" "$(printf '%q ' "${retry[@]}")"
 fi
 
 note() { printf '[INFO] %s\n' "$*"; }
 ok() { printf '[OK]   %s\n' "$*"; }
-die() { printf '[FAIL] %s\n' "$*" >&2; exit 1; }
 
 print_command() {
   printf '       '
@@ -126,15 +154,18 @@ step() {
 }
 
 require_input_file() {
-  local path=$1 label=$2 owner mode
-  [[ -n ${path} ]] || die "${label} 경로가 site.env에 없음"
-  [[ -f ${path} && ! -L ${path} ]] || die "${label}가 일반 파일이 아님: ${path}"
-  owner=$(stat -c '%u' "${path}")
-  mode=$(stat -c '%a' "${path}")
-  [[ ${owner} == 0 ]] || die "${label} 소유자는 root여야 함: ${path}"
+  local path=$1 label=$2 owner mode path_arg fix_permissions
+  [[ -n ${path} ]] || die_next "${label} 경로가 site.env에 없음" "site.env에 ${label}의 파일 경로를 지정하라"
+  [[ -f ${path} && ! -L ${path} ]] || die_next "${label}가 일반 파일이 아님: ${path}" \
+    "root 소유의 일반 파일을 준비하고 site.env에 그 경로를 지정하라"
+  printf -v path_arg '%q' "${path}"
+  fix_permissions="sudo chown root:root -- ${path_arg} && sudo chmod 0600 -- ${path_arg}"
+  owner=$(stat -c '%u' -- "${path}")
+  mode=$(stat -c '%a' -- "${path}")
+  [[ ${owner} == 0 ]] || die_next "${label} 소유자는 root여야 함: ${path}" "${fix_permissions}"
   [[ ${mode} == 400 || ${mode} == 600 ]] \
-    || die "${label} mode는 0400 또는 0600이어야 함: ${path}"
-  [[ -s ${path} ]] || die "${label}가 비어 있음: ${path}"
+    || die_next "${label} mode는 0400 또는 0600이어야 함: ${path}" "${fix_permissions}"
+  [[ -s ${path} ]] || die_next "${label}가 비어 있음: ${path}" "${label}에 필요한 값을 저장한 뒤 같은 명령을 다시 실행하라"
 }
 
 configure=(python3 scripts/site/configure-site.py --env-file "${ENV_FILE}")
@@ -147,24 +178,31 @@ fi
 
 # configure-site의 엄격한 parser/validator를 통과한 값만 source한다. 원본 site.env를
 # source하지 않으므로 command substitution이나 Secret처럼 보이는 key가 shell에 들어오지 않는다.
-eval "$(python3 scripts/site/configure-site.py --env-file "${ENV_FILE}" --print-install-env)"
+install_env=$(python3 scripts/site/configure-site.py --env-file "${ENV_FILE}" --print-install-env) \
+  || die_next "설치 입력 추출 실패" "python3 scripts/site/configure-site.py --env-file ${env_arg} --check"
+eval "${install_env}"
 note "외부 OIDC issuer 연결: ${OIDC_ISSUER} (IdP 설정은 설치기 관리 대상 아님)"
 
 if [[ ${APPLY} == true ]]; then
   case "${BASE_DOMAIN}" in
-    *.example.invalid|example.invalid) die "예제 BASE_DOMAIN을 실제 설치에 사용할 수 없음" ;;
+    *.example.invalid|example.invalid) die_next "예제 BASE_DOMAIN을 실제 설치에 사용할 수 없음" "site.env의 BASE_DOMAIN을 사이트 도메인으로 변경하라" ;;
   esac
   [[ ${FORGEJO_REPO_URL} != *example.invalid* ]] \
-    || die "예제 Forgejo URL을 실제 설치에 사용할 수 없음"
+    || die_next "예제 Forgejo URL을 실제 설치에 사용할 수 없음" "site.env의 FORGEJO_REPO_URL을 사이트 저장소 주소로 변경하라"
   [[ ${OCI_REGISTRY} != *example.invalid* ]] \
-    || die "예제 Registry URL을 실제 설치에 사용할 수 없음"
+    || die_next "예제 Registry URL을 실제 설치에 사용할 수 없음" "site.env의 OCI_REGISTRY를 사이트 레지스트리 주소로 변경하라"
   case "${PUBLIC_IP}" in
-    192.0.2.*|198.51.100.*|203.0.113.*) die "문서 전용 PUBLIC_IP를 실제 설치에 사용할 수 없음" ;;
+    192.0.2.*|198.51.100.*|203.0.113.*) die_next "문서 전용 PUBLIC_IP를 실제 설치에 사용할 수 없음" "site.env의 PUBLIC_IP를 사이트 공인 주소로 변경하라" ;;
   esac
 fi
 
 if [[ ${PHASE} == render ]]; then
   if [[ ${APPLY} == true ]]; then
+    if ! command -v helm >/dev/null 2>&1; then
+      helm_version=$(python3 -c 'import yaml; print(yaml.safe_load(open("versions.lock.yaml"))["delivery"]["helm"])' 2>/dev/null) || helm_version=
+      die_next "helm이 필요함(렌더 회귀 검사)" "helm${helm_version:+ ${helm_version}} 설치 후 재실행하라(versions.lock.yaml delivery.helm)" \
+        "설치 절차: docs/installation.md"
+    fi
     write=(python3 scripts/site/configure-site.py --env-file "${ENV_FILE}" --write)
     [[ ${ALLOW_DIRTY} == false ]] || write+=(--allow-dirty)
     step "site.env에서 계약과 전체 생성물 렌더" "${write[@]}"
@@ -199,7 +237,8 @@ fi
 
 if [[ ${PHASE} == node || ${PHASE} == all ]]; then
   [[ -n ${NODE_ROLE} ]] \
-    || die "현재 노드 '${NODE_NAME}'가 CONTROL_PLANE_HOSTNAME/WORKER_NODES에 없음(--node-name 사용 가능)"
+    || die_next "현재 노드 '${NODE_NAME}'가 CONTROL_PLANE_HOSTNAME/WORKER_NODES에 없음" \
+      "hostname -s를 site.env의 CONTROL_PLANE_HOSTNAME/WORKER_NODES와 비교하거나 --node-name <name>으로 지정하라"
   note "현재 노드: ${NODE_NAME} role=${NODE_ROLE} internal-ip=${NODE_IP}"
 
   internal_only=false
@@ -221,7 +260,7 @@ if [[ ${PHASE} == node || ${PHASE} == all ]]; then
   python3 scripts/lib/diagnose.py node-idp-route || route_rc=$?
   # 3은 이름 해석 실패로 판정 불가다. 막지 않고 위 [WARN]만 남긴다.
   ((route_rc == 0 || route_rc == 3)) \
-    || die "IdP 경로 없음. 위 [NEXT]대로 relay를 켜거나 이 노드에 IdP route를 만든 뒤 재실행"
+    || die_next "IdP 경로 없음" "위 진단에 따라 relay를 켜거나 이 노드에 IdP route를 만든 뒤 재실행하라"
 
   # 이후 containerd/Helm/이미지 작업이 모두 계약 프록시를 전제로 한다. Squid 담당 노드에서는
   # 다른 node 설정보다 먼저 프록시를 올려야 원툴 설치 순서가 env 검증 → egress 준비 → 소비자
@@ -293,7 +332,7 @@ if [[ ${PHASE} == node ]]; then
 fi
 
 [[ ${NODE_NAME} == "${CONTROL_PLANE_HOSTNAME}" ]] \
-  || die "cluster phase는 control-plane '${CONTROL_PLANE_HOSTNAME}'에서만 실행 가능"
+  || die_next "cluster phase는 control-plane '${CONTROL_PLANE_HOSTNAME}'에서만 실행 가능" "control-plane 호스트에서 같은 명령을 실행하라"
 
 KUBECTL_BIN=${KUBECTL_BIN:-/var/lib/rancher/rke2/bin/kubectl}
 KUBECONFIG_PATH=${KUBECONFIG_PATH:-/etc/rancher/rke2/rke2.yaml}
@@ -331,13 +370,17 @@ PY
     ((${#missing[@]})) || { ok "Argo app-of-apps Application 생성 확인"; return 0; }
     sleep 5
   done
-  die "Argo Application 생성 timeout: ${missing[*]}"
+  die_next "Argo Application 생성 timeout: ${missing[*]}" \
+    "kubectl -n devtroncd get applications" \
+    "kubectl -n devtroncd describe application platform-bootstrap" \
+    "sudo bash ./sadp --configure-argocd-repo --check"
 }
 
 wait_for_install_revision() {
   local application deadline revision status
   [[ ${SADP_INSTALL_ALL:-false} == true ]] || return 0
-  [[ ${SADP_INSTALL_REVISION:-} =~ ^[0-9a-f]{40}$ ]] || die "통합 설치 Git revision 없음"
+  [[ ${SADP_INSTALL_REVISION:-} =~ ^[0-9a-f]{40}$ ]] || die_next "통합 설치 Git revision 없음" \
+    "통합 설치 진입점에서 --phase all 계획과 Git revision을 확인한 뒤 적용하라"
   for application in platform-bootstrap platform-resources; do
     kctl annotate applications.argoproj.io -n devtroncd "${application}" \
       argocd.argoproj.io/refresh=hard --overwrite >/dev/null
@@ -351,7 +394,9 @@ wait_for_install_revision() {
       sleep 5
     done
     [[ ${revision} == "${SADP_INSTALL_REVISION}" && ${status} == Synced ]] \
-      || die "${application}이 이번 설치 revision으로 동기화되지 않음"
+      || die_next "${application}이 이번 설치 revision으로 동기화되지 않음" \
+        "kubectl -n devtroncd get application ${application} -o jsonpath='{.status.sync}'" \
+        "sudo bash ./sadp --configure-argocd-repo --check 로 저장소 연결을 확인한 뒤 다시 실행하라"
   done
 }
 

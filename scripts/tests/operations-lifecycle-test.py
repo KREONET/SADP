@@ -192,6 +192,15 @@ with tempfile.TemporaryDirectory() as tmp:
         cwd=upstream,
         check=True,
     )
+    worktree = tmp_path / "linked"
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(worktree)], cwd=installed, check=True)
+    check(
+        "OP-06 linked worktree root can plan a SADP update",
+        ["bash", "scripts/ops/update-sadp.sh", "--repository", str(upstream)],
+        0,
+        ("local=1.0.0 remote=1.0.1", "계획만 확인함"),
+        cwd=worktree,
+    )
     check(
         "OP-05 updater applies only verified fast-forward",
         [

@@ -669,21 +669,22 @@ func (api *apiServer) handleDeleteDeploymentRequest(w http.ResponseWriter, r *ht
 	}
 	if enqueue {
 		if err := api.forgejo.enqueue(request.ID); err != nil {
+			const detail = "삭제 처리 대기열이 가득 찼습니다. 잠시 후 다시 시도하세요."
 			replacement := request
 			replacement.FailedFromState = request.State
 			replacement.State = stateFailed
-			replacement.Message = "삭제 처리 대기열이 가득 찼습니다. 잠시 후 다시 시도하세요."
-			if updated, applied, updateErr := api.store.updateIfCurrent(request, replacement); updateErr == nil && applied {
+			replacement.Message = detail
+			if updated, _, updateErr := api.store.updateIfCurrent(request, replacement); updateErr == nil {
 				request = updated
-			} else {
-				request = replacement
 			}
 			w.Header().Set("Retry-After", "60")
 			writeProblem(w, http.StatusServiceUnavailable,
 				"urn:sadp:portal:problem:queue-full", "처리 대기열 포화",
-				request.Message, nil)
+				detail, nil)
 			return
 		}
+	} else if request.State == stateDeleting {
+		_, _ = api.forgejo.enqueueIfIdle(request.ID)
 	}
 	status := http.StatusAccepted
 	if request.State == stateDeleted {

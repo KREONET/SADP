@@ -4,21 +4,32 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import ipaddress
 import json
 import os
 import pathlib
 import re
+import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import cache
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_TEMPLATE = ROOT / "environments" / "site.env.example"
 DEFAULT_OUTPUT = pathlib.Path("/etc/sadp/site.env")
+DRAFT_HEADER = "# SADP wizard draft: 검증 전 답변. configure-site에 직접 넘기지 마라"
+DRAFT_BASE_PREFIX = "# sadp-draft-base-sha256="
+DRAFT_BASE = re.compile(re.escape(DRAFT_HEADER + "\n" + DRAFT_BASE_PREFIX) + r"(none|[a-f0-9]{64})(?:\n|$)")
+TLS_PROGRESS_KEYS = {"ACME_STAGING_VERIFIED", "TLS_ISSUER_MODE", "EXISTING_GATEWAY_TLS_READY"}
+REPAIR_NEXT = "[NEXT] 같은 --repair 명령을 다시 실행하십시오"
 ASSIGNMENT = re.compile(r"^(?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)$")
 
 
@@ -481,7 +492,8 @@ def automatic_network_defaults(values: dict[str, str]) -> dict[str, tuple[str, s
     return candidates
 
 
-def collect_answers(values: dict[str, str], *, advanced: bool, detect: bool) -> None:
+def collect_answers(values: dict[str, str], *, advanced: bool, detect: bool,
+                    draft_for: pathlib.Path | None = None) -> None:
     template_values = parse_values(DEFAULT_TEMPLATE.read_text(encoding="utf-8"))
     for title, questions in SECTIONS:
         print(f"\n== {title} ==")
@@ -524,6 +536,8 @@ def collect_answers(values: dict[str, str], *, advanced: bool, detect: bool) -> 
             if question.key not in skipped and should_ask(question, values):
                 propose_topology_default(question, values)
                 values[question.key] = answer(question, values.get(question.key, ""))
+        if draft_for is not None:
+            save_draft(draft_for, values)
 
 
 def parse_values(content: str) -> dict[str, str]:
@@ -560,10 +574,7 @@ def answer(question: Question, current: str) -> str:
     while True:
         choices = f" ({'/'.join(question.choices)})" if question.choices else ""
         default = current if current else "비움"
-        try:
-            raw = input(f"{question.label}{choices} [{default}]: ").strip()
-        except EOFError as error:
-            raise RuntimeError("입력이 중단됨") from error
+        raw = input(f"{question.label}{choices} [{default}]: ").strip()
         value = current if not raw else ("" if raw == "-" else raw)
         if not value and not question.optional:
             print("  값이 필요합니다.", file=sys.stderr)
@@ -701,7 +712,7 @@ def repair_answers(message: str, values: dict[str, str]) -> bool:
 
 def save_with_repair(output: pathlib.Path, content: str, values: dict[str, str]) -> bool:
     while True:
-        # 검증 전 답변은 메모리에만 보관하고 성공했을 때만 기존 파일을 원자적으로 교체한다.
+        # 오류를 고치는 중에도 설치기가 읽는 기존 파일은 마지막 검증 성공본을 유지한다.
         try:
             write_candidate(output, replace_values(content, values))
             return True
@@ -712,21 +723,130 @@ def save_with_repair(output: pathlib.Path, content: str, values: dict[str, str])
                 return False
 
 
-def write_candidate(output: pathlib.Path, content: str) -> None:
+def ensure_output_writable(output: pathlib.Path) -> None:
+    parent = output.parent
+    while not parent.exists() and not parent.is_symlink() and parent != parent.parent:
+        parent = parent.parent
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        raise PermissionError(output)
+    if output.is_symlink() or (output.exists() and not (output.is_file() and os.access(output, os.R_OK))):
+        raise PermissionError(output)
+
+
+def write_candidate(output: pathlib.Path, content: str, *, validate_env: bool = True) -> None:
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if output.is_symlink():
         raise RuntimeError(f"symlink 출력은 허용하지 않음: {output}")
     fd, raw_path = tempfile.mkstemp(prefix=".site.env.", dir=output.parent, text=True)
     candidate = pathlib.Path(raw_path)
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
             stream.write(content)
-        validate(candidate)
+        if validate_env:
+            validate(candidate)
         os.replace(candidate, output)
-        output.chmod(0o600)
     finally:
         candidate.unlink(missing_ok=True)
+
+
+def draft_path(output: pathlib.Path) -> pathlib.Path:
+    return output.with_name(output.name + ".draft")
+
+
+@cache
+def site_schema():
+    # 검증 전 답변에도 site.env와 같은 Secret 판별 기준을 적용한다.
+    spec = importlib.util.spec_from_file_location("configure_site", ROOT / "scripts/site/configure-site.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def draft_values(values: dict[str, str]) -> dict[str, str]:
+    schema = site_schema()
+    safe = {}
+    for key, value in values.items():
+        if key not in schema.KNOWN_KEYS:
+            continue
+        # 경로 질문에 붙여넣은 본문과 사용자 템플릿의 임의 key·주석은 초안에 옮기지 않는다.
+        path = value.strip("\"'")
+        if schema.SENSITIVE_VALUE.search(value) or re.search(r"://[^/\s?#]*@", value):
+            continue
+        if value and key.endswith(("_TOKEN_FILE", "_SECRET_FILE", "_DOCKERCONFIG")):
+            try:
+                schema.safe_absolute_path(path, key)
+            except schema.ConfigError:
+                continue
+        elif value and key in {"PROVIDED_CERTIFICATE_PATH", "PROVIDED_PRIVATE_KEY_PATH"}:
+            if not path.startswith(("/", "wildcard/")) or not path.lower().endswith(".pem"):
+                continue
+        safe[key] = value
+    return safe
+
+
+def read_regular_file(path: pathlib.Path) -> tuple[bytes, float]:
+    # 기준선을 읽는 사이 링크나 FIFO로 바뀌어도 대상을 따라가거나 입력을 기다리지 않는다.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"일반 파일만 사용할 수 있음: {path}")
+        return stream.read(), info.st_mtime
+
+
+def output_sha256(output: pathlib.Path) -> str:
+    try:
+        data, _ = read_regular_file(output)
+    except FileNotFoundError:
+        return "none"
+    return hashlib.sha256(data).hexdigest()
+
+
+def save_draft(output: pathlib.Path, values: dict[str, str]) -> bool:
+    path = draft_path(output)
+    try:
+        header = f"{DRAFT_HEADER}\n{DRAFT_BASE_PREFIX}{output_sha256(output)}"
+        write_candidate(path, replace_values(header, draft_values(values)), validate_env=False)
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        print(f"[WARN] 답변 초안 저장 실패: {path} ({error})", file=sys.stderr)
+        return False
+    return True
+
+
+class StaleDraftError(ValueError):
+    """명시적인 이어하기에서 오래된 답변을 자동 적용하지 않도록 사용 오류로 구분한다."""
+
+
+def read_draft(output: pathlib.Path, *, resume: bool, yes: bool) -> dict[str, str] | None:
+    path = draft_path(output)
+    try:
+        data, mtime = read_regular_file(path)
+    except FileNotFoundError:
+        return None
+    content = data.decode("utf-8")
+    modified = datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    base = DRAFT_BASE.match(content)
+    if base and base.group(1) == output_sha256(output):
+        use = resume or yes or confirm(f"이전 중단된 답변 초안이 있습니다({modified}). 이어서 진행할까요?", default=True)
+    elif resume:
+        raise StaleDraftError(f"답변 초안 이후 site.env가 바뀌었습니다({modified})")
+    elif yes:
+        print(f"[WARN] site.env가 초안보다 새로워 초안을 적용하지 않음: {path}", file=sys.stderr)
+        return None
+    else:
+        use = confirm(f"이전 답변 초안({modified}): site.env가 초안 이후 바뀌었습니다. "
+                      "그래도 초안 답변을 적용할까요?", default=False)
+    return draft_values(parse_values(content)) if use else None
+
+
+def interruption_reason(error: BaseException) -> str:
+    if isinstance(error, EOFError):
+        return "입력 종료(EOF)"
+    if isinstance(error, KeyboardInterrupt):
+        return "사용자 중단(Ctrl+C)"
+    return str(error)
 
 
 def installer_command(args: argparse.Namespace, output: pathlib.Path) -> list[str]:
@@ -744,6 +864,8 @@ def installer_command(args: argparse.Namespace, output: pathlib.Path) -> list[st
         command.append("--allow-dirty")
     if args.skip_idp_verify:
         command.append("--skip-idp-verify")
+    if args.resume:
+        command.append("--resume")
     if args.apply:
         command.append("--apply")
     return command
@@ -768,6 +890,7 @@ def apply_defaults(values: dict[str, str]) -> None:
     values.setdefault("SADP_SSH_USER", "root")
     values.setdefault("WORKER_INTERNAL_ONLY", "false")
     values.setdefault("IDP_RELAY_ENABLED", "false")
+    values.setdefault("SADP_PORTAL_FORGEJO_TOKEN_FILE", "/etc/sadp/secrets/forgejo-portal-token")
 
 
 def parse_args() -> argparse.Namespace:
@@ -782,7 +905,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--node-name")
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--yes", action="store_true", help="최종 저장 확인만 생략")
+    parser.add_argument("--resume", action="store_true", help="all phase를 이어서 실행하도록 설치기로 전달")
+    parser.add_argument("--yes", action="store_true", help="기준선이 같은 초안만 이어하기, 최종 저장 확인 생략")
+    parser.add_argument("--resume-draft", action="store_true", help="site.env 기준선이 같은 답변 초안을 묻지 않고 사용")
     parser.add_argument("--show-questions", action="store_true")
     parser.add_argument("--advanced", action="store_true", help="기본값 생략 없이 기존 상세 질문 사용")
     parser.add_argument("--no-detect", action="store_true", help="로컬 NIC와 RKE2 클러스터 네트워크 조회 생략")
@@ -793,29 +918,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    if args.apply and args.phase == "none":
-        print("[FAIL] --apply에는 --phase가 필요함", file=sys.stderr)
-        return 2
-    if args.show_questions:
-        for title, questions in SECTIONS:
-            print(f"[{title}]")
-            for question in questions:
-                print(f"  {question.key}: {question.label}")
-        return 0
-
-    if args.repair and not args.output.is_file():
-        print("[FAIL] --repair에는 기존 --output 파일이 필요합니다. 이전에 저장되지 않은 답변은 복원할 수 없습니다.", file=sys.stderr)
-        return 1
-    source = args.output if args.output.exists() else args.template
-    if not source.is_file() or source.is_symlink():
-        print(f"[FAIL] 입력 template/site.env를 읽을 수 없음: {source}", file=sys.stderr)
-        return 1
-    content = source.read_text(encoding="utf-8")
-    values = parse_values(content)
-    apply_defaults(values)
-
+def confirm_save(args: argparse.Namespace, values: dict[str, str], *, drafts_enabled: bool) -> bool:
     print("SADP 대화형 설치 준비")
     print("- Enter: 현재값 유지, - 입력: 선택값 비우기")
     print("- password/token/private key 본문은 묻지 않고 root 전용 파일 경로만 받습니다.")
@@ -829,7 +932,8 @@ def main() -> int:
         if args.phase == "all":
             print("- Git commit/push와 노드 순차 재시작에 따른 서비스 중단이 포함됩니다.")
     if not args.repair:
-        collect_answers(values, advanced=args.advanced, detect=not (args.no_detect or args.advanced))
+        collect_answers(values, advanced=args.advanced, detect=not (args.no_detect or args.advanced),
+                        draft_for=args.output if drafts_enabled else None)
     clear_inactive(values)
 
     print("\n저장 전 요약")
@@ -840,18 +944,107 @@ def main() -> int:
           f" guarded={values.get('GUARDED_INTERFACES') or '없음'}")
     print(f"  내부망 CIDR={values.get('NODE_INTERNAL_CIDRS', '미입력')} control-plane IP={values.get('CONTROL_PLANE_IP', '미입력')}")
     print(f"  output={args.output}")
-    if not args.yes:
-        confirmation = input("검증 후 저장할까요? [y/N]: ").strip().lower()
-        if confirmation not in {"y", "yes"}:
-            print("[INFO] 저장하지 않고 종료")
-            return 0
+    return args.yes or input("검증 후 저장할까요? [y/N]: ").strip().lower() in {"y", "yes"}
+
+
+def main() -> int:
+    args = parse_args()
+    if args.repair and args.resume_draft:
+        print("[FAIL] --repair는 저장된 site.env만 고칩니다. 답변 초안 이어하기(--resume-draft)와 함께 쓸 수 없습니다",
+              file=sys.stderr)
+        print("[NEXT] 초안을 이어가려면 --repair 없이 --resume-draft로 실행하고, "
+              "저장된 site.env를 고치려면 --resume-draft 없이 --repair로 실행하십시오", file=sys.stderr)
+        return 2
+    if args.resume and args.phase != "all":
+        print("[FAIL] --resume은 --phase all에서만 사용할 수 있습니다.", file=sys.stderr)
+        print("[NEXT] bash ./sadp --install --interactive --phase all --resume", file=sys.stderr)
+        return 2
+    if args.apply and args.phase == "none":
+        print("[FAIL] --apply에는 --phase가 필요함", file=sys.stderr)
+        print("[NEXT] --phase all|render|node|cluster 중 하나와 함께 실행: "
+              "bash ./sadp --install --interactive --env-file <site.env> --phase all --apply", file=sys.stderr)
+        return 2
+    if args.show_questions:
+        for title, questions in SECTIONS:
+            print(f"[{title}]")
+            for question in questions:
+                print(f"  {question.key}: {question.label}")
+        return 0
 
     try:
-        if not save_with_repair(args.output, content, values):
-            return 1
-    except (OSError, RuntimeError, ValueError) as error:
-        print(f"[FAIL] {error}", file=sys.stderr)
+        ensure_output_writable(args.output)
+    except OSError:
+        print(f"[FAIL] site.env 출력 경로에 쓸 수 없음: {args.output}", file=sys.stderr)
+        print("[NEXT] sudo bash ./sadp --install --interactive          (기본 /etc/sadp/site.env)", file=sys.stderr)
+        print("[NEXT] 또는 쓰기 가능한 경로 지정: bash ./sadp --install-wizard --output <경로>", file=sys.stderr)
         return 1
+    if args.repair and not args.output.is_file():
+        print("[FAIL] --repair에는 기존 --output 파일이 필요합니다.", file=sys.stderr)
+        print("[NEXT] --repair 없이 같은 명령을 실행해 답변을 입력하거나 초안을 이어가십시오.", file=sys.stderr)
+        return 1
+    draft = draft_path(args.output)
+    drafts_enabled = not args.repair and not args.output.resolve().is_relative_to(ROOT)
+    if args.repair:
+        if os.path.lexists(draft):
+            print(f"[INFO] 답변 초안은 사용하지 않음(--repair): {draft}")
+    elif not drafts_enabled:
+        print("[WARN] 저장소 내부 출력은 답변 초안을 저장하지 않습니다.", file=sys.stderr)
+
+    values = None
+    try:
+        previous = read_draft(args.output, resume=args.resume_draft, yes=args.yes) if drafts_enabled else None
+        output_exists = args.output.exists()
+        source = args.output if args.repair or output_exists else args.template
+        if source.is_file() and not source.is_symlink():
+            content = source.read_text(encoding="utf-8")
+        elif previous is not None and not source.exists() and not source.is_symlink():
+            # 외부 템플릿이 사라져도 초안에 담긴 설정으로 이어갈 수 있다.
+            content = ""
+        else:
+            raise ValueError(f"입력 template/site.env를 읽을 수 없음: {source}")
+        values = parse_values(content)
+        if previous is not None:
+            if output_exists:
+                # 설치기가 전진시킨 TLS 단계는 현재 site.env에만 기록된다.
+                for key in TLS_PROGRESS_KEYS:
+                    previous.pop(key, None)
+            values.update(previous)
+        apply_defaults(values)
+        confirmed = confirm_save(args, values, drafts_enabled=drafts_enabled)
+        if not confirmed:
+            print("[INFO] 저장하지 않고 종료")
+        if not confirmed or not save_with_repair(args.output, content, values):
+            if args.repair:
+                print(REPAIR_NEXT, file=sys.stderr)
+            elif drafts_enabled and save_draft(args.output, values):
+                print(f"[INFO] 답변 초안 유지: {draft}")
+            return 1 if confirmed else 0
+    except StaleDraftError as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        print(f"[NEXT] 현재 site.env로 시작하려면 초안을 지운 뒤 다시 실행: rm {shlex.quote(str(draft.absolute()))}",
+              file=sys.stderr)
+        print("[NEXT] 초안 내용을 확인하려면 --resume-draft 없이 실행해 묻는 질문에 답하십시오", file=sys.stderr)
+        return 2
+    except (KeyboardInterrupt, EOFError, ImportError, OSError, RuntimeError, ValueError) as error:
+        print(f"[FAIL] 질문형 설치 중단: {interruption_reason(error)}", file=sys.stderr)
+        if args.repair:
+            print(REPAIR_NEXT, file=sys.stderr)
+            return 1
+        # 이어하기 여부를 묻는 동안 끊기면 기존 초안을 초기값으로 덮어쓰지 않는다.
+        if values is not None:
+            saved = drafts_enabled and save_draft(args.output, values)
+        else:
+            saved = isinstance(error, (EOFError, KeyboardInterrupt)) and drafts_enabled and draft.is_file()
+        if saved:
+            print(f"[NEXT] 답변 초안 저장: {draft}. 같은 명령으로 다시 실행하면 이어서 진행합니다", file=sys.stderr)
+        else:
+            print("[NEXT] 입력 파일과 출력 경로를 확인한 뒤 같은 명령을 다시 실행하십시오.", file=sys.stderr)
+        return 1
+    if drafts_enabled:
+        try:
+            draft.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"[WARN] 검증된 env 저장 후 초안 삭제 실패: {draft} ({error})", file=sys.stderr)
     print(f"[OK]   검증된 site.env 저장(mode 0600): {args.output}")
     print("[INFO] 외부 IdP client Secret을 준비하십시오: "
           + ("공통 Secret 1개" if values.get("OIDC_SHARED_CLIENT_ID") else "secure-demo/portal/openbao 각각 1개"))
@@ -872,5 +1065,6 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (EOFError, KeyboardInterrupt, RuntimeError, OSError, ValueError) as error:
-        print(f"\n[FAIL] 질문형 설치 중단: {error}", file=sys.stderr)
+        print(f"\n[FAIL] 질문형 설치 중단: {interruption_reason(error)}", file=sys.stderr)
+        print("[NEXT] 입력 파일과 출력 경로를 확인한 뒤 같은 명령을 다시 실행하십시오.", file=sys.stderr)
         raise SystemExit(1)

@@ -87,6 +87,7 @@ GROUP:check — 커밋 전에 통과시킬 것
 guard|bash|scripts/ci-guard.sh|금지 입력 차단. pre-commit과 CI가 같은 것을 쓴다
 render-test|bash|scripts/tests/render-test.sh|helm template 회귀
 test|special|test|회귀 시험 전부 + guard + render-test
+test-portal|bash|scripts/tests/portal-checks.sh|Portal Go vet/test + UI typecheck/lint/test
 TABLE
 )
 
@@ -131,9 +132,14 @@ list_commands() {
 # 소음에 묻힌다. 반대로 ci-guard와 git diff --check는 이 checkout 자체의 동기화와 금지 입력을
 # 보는 것이므로 실제 저장소에서 돌린다.
 run_test_suite() {
-  local failed=0 script fixture
+  local script fixture
+  local -a failed=()
+  if ! command -v helm >/dev/null 2>&1; then
+    printf '[WARN] helm 없음: render-test와 configure-site --write 관련 시험이 실패/SKIP됩니다\n' >&2
+  fi
   if ! fixture=$(python3 scripts/tests/sadp_test_fixture.py --build); then
     printf '\n[FAIL] 회귀 시험 fixture 준비 실패\n' >&2
+    printf '[NEXT] 준비 오류를 확인한 뒤 다시 실행: bash ./sadp --test\n' >&2
     return 1
   fi
   # shellcheck disable=SC2064 # fixture 경로는 지금 고정해야 한다.
@@ -141,16 +147,17 @@ run_test_suite() {
   printf '[INFO] 시험 fixture: 예제 site.env로 렌더한 작업 트리 사본\n'
   for script in scripts/tests/*-test.py; do
     printf '\n=== %s ===\n' "${script}"
-    SADP_TEST_FIXTURE_ROOT=${fixture} python3 "${fixture}/${script}" || failed=1
+    SADP_TEST_FIXTURE_ROOT=${fixture} python3 "${fixture}/${script}" || failed+=("python3 ${script}")
   done
   printf '\n=== scripts/tests/render-test.sh ===\n'
-  (cd "${fixture}" && bash scripts/tests/render-test.sh) || failed=1
+  (cd "${fixture}" && bash scripts/tests/render-test.sh) || failed+=("bash scripts/tests/render-test.sh")
   printf '\n=== scripts/ci-guard.sh ===\n'
-  bash scripts/ci-guard.sh || failed=1
+  bash scripts/ci-guard.sh || failed+=("bash scripts/ci-guard.sh")
   printf '\n=== git diff --check ===\n'
-  git diff --check || failed=1
-  if ((failed)); then
-    printf '\n[FAIL] 회귀 시험 실패\n' >&2
+  git diff --check || failed+=("git diff --check")
+  if ((${#failed[@]})); then
+    printf '\n[FAIL] 회귀 시험 실패: %s\n' "${failed[*]}" >&2
+    printf '[NEXT] 실패한 단계만 다시 실행: %s\n' "${failed[@]}" >&2
     return 1
   fi
   printf '\n[OK]   회귀 시험 전부 통과\n'

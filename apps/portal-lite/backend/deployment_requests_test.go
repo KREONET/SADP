@@ -577,6 +577,139 @@ func TestDeleteDeploymentRequestRequiresOwnerAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func deleteAsOwner(handler http.Handler, request deploymentRequest) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/deployment-requests/"+request.ID, nil)
+	req.Header.Set(requesterHeader, request.Requester)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	return response
+}
+
+func TestDeleteReplayRequeuesStrandedDeleting(t *testing.T) {
+	_, client := newFakeForgejo(t)
+	client.queue = make(chan string, 1)
+	api, handler := newTestAPI(t, client)
+	request := renderedRequest(t, "public")
+	request.Requester = "owner@example.invalid"
+	request.State = stateDeleting
+	request.DeletionRequested = true
+	if err := api.store.create(request, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.enqueue("occupied"); err != nil {
+		t.Fatal(err)
+	}
+	if response := deleteAsOwner(handler, request); response.Code != http.StatusAccepted {
+		t.Fatalf("큐 포화 중 삭제 재요청 status=%d body=%s", response.Code, response.Body)
+	}
+	client.finishQueued(<-client.queue)
+	for range 2 {
+		response := deleteAsOwner(handler, request)
+		if response.Code != http.StatusAccepted || decodeRequest(t, response).State != stateDeleting {
+			t.Fatalf("삭제 재요청 status=%d body=%s", response.Code, response.Body)
+		}
+	}
+	if _, exists := client.queued[request.ID]; !exists || len(client.queue) != 1 {
+		t.Fatalf("삭제 재요청이 하나의 작업으로 예약되지 않음: %v", client.queued)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitForState(t, api, request.ID, stateDeleted)
+}
+
+func TestMergePreservesEarlierPullRequestSnapshot(t *testing.T) {
+	for _, tc := range []struct{ before, after string }{
+		{statePROpen, stateMerged},
+		{stateDeleting, stateDeleted},
+	} {
+		t.Run(tc.before, func(t *testing.T) {
+			_, client := newFakeForgejo(t)
+			api, _ := newTestAPI(t, client)
+			request := renderedRequest(t, "public")
+			request.Requester = "owner@example.invalid"
+			request.State = tc.before
+			request.DeletionRequested = tc.before == stateDeleting
+			request.PullRequest = &pullRequestRef{Number: 7, State: "open"}
+			if err := api.store.create(request, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, _ := api.store.get(request.ID)
+			client.process(t.Context(), request.ID)
+			current, _ := api.store.get(request.ID)
+			if current.State != tc.after || current.PullRequest == nil || current.PullRequest.State != "merged" {
+				t.Fatalf("병합 후 요청 상태=%s PR=%v", current.State, current.PullRequest)
+			}
+			if snapshot.PullRequest.State != "open" {
+				t.Fatalf("병합 전에 읽은 PR 상태가 %q로 바뀜", snapshot.PullRequest.State)
+			}
+		})
+	}
+}
+
+func TestDeleteQueueFullResponseMatchesStore(t *testing.T) {
+	const wantDetail = "삭제 처리 대기열이 가득 찼습니다. 잠시 후 다시 시도하세요."
+	for _, outcome := range []string{"applied", "concurrent-update", "storage-error"} {
+		t.Run(outcome, func(t *testing.T) {
+			client := &forgejoClient{queue: make(chan string, 1)}
+			api, handler := newTestAPI(t, client)
+			request := sampleRequest("delete-when-full", stateDeployed)
+			if err := api.store.create(request, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.enqueue("occupied"); err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan *httptest.ResponseRecorder, 1)
+			// beginDelete가 영속화한 직후 큐 등록을 잠시 멈춰 CAS 결과 세 가지를 재현한다.
+			func() {
+				client.queueMu.Lock()
+				defer client.queueMu.Unlock()
+				go func() { result <- deleteAsOwner(handler, request) }()
+				deleting := waitForState(t, api, request.ID, stateDeleting)
+				switch outcome {
+				case "concurrent-update":
+					deleting.Message = "워커가 삭제 단계를 갱신했습니다."
+					if err := api.store.update(deleting); err != nil {
+						t.Fatal(err)
+					}
+				case "storage-error":
+					if err := api.store.close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}()
+			response := <-result
+			var payload problem
+			if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if response.Code != http.StatusServiceUnavailable || payload.Type != "urn:sadp:portal:problem:queue-full" ||
+				payload.Detail != wantDetail || response.Header().Get("Retry-After") != "60" {
+				t.Fatalf("삭제 대기열 포화 status=%d body=%s", response.Code, response.Body)
+			}
+			stored, _ := api.store.get(request.ID)
+			if !stored.DeletionRequested {
+				t.Fatal("삭제 요청이 유실됨")
+			}
+			if outcome == "applied" {
+				if stored.State != stateFailed || stored.FailedFromState != stateDeleting || stored.Message != wantDetail {
+					t.Fatalf("저장된 삭제 실패 state=%s failedFrom=%s message=%q", stored.State, stored.FailedFromState, stored.Message)
+				}
+			} else if stored.State != stateDeleting || stored.Message == wantDetail {
+				t.Fatalf("미적용된 삭제 실패를 저장함: state=%s message=%q", stored.State, stored.Message)
+			}
+		})
+	}
+}
+
 func TestDeleteDeploymentRequestRejectsStaleAndInProgress(t *testing.T) {
 	_, client := newFakeForgejo(t)
 	api, handler := newTestAPI(t, client)

@@ -968,6 +968,10 @@ func unfinishedRequest(request deploymentRequest) bool {
 			(request.DeletionRequested || lifecycleTransition(request.FailedFromState)))
 }
 
+func inFlightRequest(request deploymentRequest) bool {
+	return unfinishedState(request.State) && !request.SecretWritePending
+}
+
 // resumable은 재시작 후 남은 단계를 이어가야 하는 요청을 생성 순서로 돌려준다.
 func (s *store) resumable() []deploymentRequest {
 	s.mu.Lock()
@@ -983,6 +987,19 @@ func (s *store) resumable() []deploymentRequest {
 		}
 	}
 	return pending
+}
+
+// 실패를 주기마다 재시도하면 외부 장애가 계속되는 동안 같은 작업을 반복하게 된다.
+func (s *store) inFlight() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	for _, id := range s.ordered {
+		if inFlightRequest(s.byID[id]) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (s *store) close() error {

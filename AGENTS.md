@@ -87,6 +87,7 @@ diff -u <원본>/contracts/platform-production.yaml contracts/platform-productio
 
 ```bash
 bash ./sadp --test          # 아래를 전부 돌린다
+bash ./sadp --test-portal   # Portal Go/UI 검사(CI portal job과 동일)
 ```
 
 진입점 파일 이름은 `sadp`이고 실행 권한을 전제로 하지 않는다. 따라서

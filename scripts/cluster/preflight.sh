@@ -53,8 +53,14 @@ if [[ ${IMAGE_PULL_ONLY} != true ]]; then
     .metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true"
     or .metadata.annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true"
   )] | length')
-  [[ ${default_storage_classes} -eq 1 ]] \
-    || die "기본 StorageClass는 정확히 1개여야 함: ${default_storage_classes}"
+  if ((default_storage_classes == 0)); then
+    die_next "기본 StorageClass는 정확히 1개여야 함: 0" \
+      "StorageClass가 없으면 sudo bash ./sadp --install-local-path-storage로 계획을 확인한 뒤 --apply로 적용하라" \
+      "기존 StorageClass가 있으면 하나에 storageclass.kubernetes.io/is-default-class=true annotation을 지정하라"
+  elif ((default_storage_classes > 1)); then
+    die_next "기본 StorageClass는 정확히 1개여야 함: ${default_storage_classes}" \
+      "kubectl get storageclass로 기본값을 선택하고 나머지에서 is-default-class annotation을 제거하라(정식·beta 키 모두 확인)"
+  fi
 fi
 
 preflight_namespace="sadp-preflight-$(date +%s)-$$"

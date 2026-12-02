@@ -6,7 +6,11 @@ cd "$(dirname "$0")/../.."
 # 불필요한 파일 권한 경고가 반복되어 실제 렌더 실패가 묻힌다.
 unset KUBECONFIG
 # 실행 파일 부재를 금지 profile의 정상 거부로 세지 않도록 먼저 확인한다.
-command -v helm >/dev/null 2>&1 || { echo "[FAIL] helm이 필요합니다"; exit 1; }
+command -v helm >/dev/null 2>&1 || {
+  echo "[FAIL] helm이 필요합니다" >&2
+  echo "[NEXT] docs/installation.md에 따라 versions.lock.yaml의 delivery.helm 버전을 설치한 뒤 다시 실행하라" >&2
+  exit 1
+}
 CONTRACT=contracts/values-platform-production.yaml
 PASS=0; FAILED=0
 readarray -t SITE_VALUES < <(python3 - <<'PY'
